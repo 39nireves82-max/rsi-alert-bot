@@ -2380,70 +2380,7 @@ def run_watchlist_entry_screener():
                     eff_tp = tp
                     max_slip_price = round_to_tick((eff_tp + 1.25 * sl) / 2.25, sym_u)
 
-                # Säule 9: Header-Steuerung und Farb-Badges (Zentralisiert)
-                header, account_badges = get_telegram_header_and_badges(matched_accounts, is_crypto, is_short)
-                if is_other_deriv:
-                    header = "🧪 INVARIX LABOR ALERT (PHASE 7 QUARANTÄNE)"
-                    
-                accounts_str = "\n".join(account_badges)
-                
-                has_prop = any(a_type in ["apex", "eod_futures", "ftmo"] for acc, a_type in matched_accounts)
-                has_private = any(a_type == "private" for acc, a_type in matched_accounts)
-                
-                routing_blocks = []
-                
-                if is_prop_future:
-                    routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (Apex / MFFU EOD)]\nℹ️ <i>Auch zulässig für: [👤 Privates Futures-Depot]</i>")
-                elif is_prop_forex:
-                    routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (FTMO)]\nℹ️ <i>Auch zulässig für: [👤 Privates Devisen-Depot]</i>")
-                elif is_other_deriv:
-                    routing_blocks.append("🎯 Status: [🧪 EXPERIMENT / LABOR]\n⚠️ Streng defensiv handeln! Nicht für Prop-Accounts freigegeben.")
-                else:
-                    if has_prop:
-                        routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (Apex / FTMO)]\n⚠️ <i>Streng limitiert auf freigegebenen Master-Kader</i>")
-                    if has_private:
-                        routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [👤 Privates Depot]\nℹ️ <i>Freies Sizing nach Kontogröße & Risiko</i>")
-                    if not routing_blocks:
-                        routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [Allgemein]")
-                    
-                routing_str = "\n\n".join(routing_blocks)
-                if any(str(acc.get("execution_mode", "")).strip().upper() == "LIVE_AUTO" for acc, a_type in matched_accounts):
-                    exec_mode_str = "⚡ <b>Ausführung:</b> 🟢 LIVE-AUTO aktiviert"
-                elif any(str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO" for acc, a_type in matched_accounts):
-                    exec_mode_str = "⚡ <b>Ausführung:</b> 🟡 SEMI-AUTO (1-Tap-Freigabe über Ops-Bot)"
-                else:
-                    exec_mode_str = "⚡ <b>Ausführung:</b> 🔵 Co-Pilot (Manuelle Orderaufgabe)"
-                limit_label = "Max. Kaufkurs" if not is_short else "Min. Verkaufskurs"
-
-                tp_display = "Kein TP (Offener Trend-Runner)" if eff_tp <= 0.0 else format_price(eff_tp, sym_u)
-
-                msg = f"""<b>{header} — {html.escape(display_name)}</b>
-
-{routing_str}
-{exec_mode_str}
-
-<b>Konten:</b>
-{accounts_str}
-
-<b>Richtung:</b> {sig_dir_str}
-<b>Setup:</b> {setup_name}
-<b>Signal-Score:</b> {score} / 100
-<b>Timeframe:</b> {tf}
-
-<b>Trigger-Kurs:</b> {format_price(c_p, sym_u)}
-🎯 <b>{limit_label} (CRV ≥ 1.25):</b> {format_price(max_slip_price, sym_u)}
-🛑 <b>Stop-Loss:</b> {format_price(sl, sym_u)}
-🎯 <b>Take-Profit:</b> {tp_display}
-
-<b>Handelszeit:</b> Session aktiv
-⚠️ <i>Rules Never Bend — Prüfe Spread vor Orderaufgabe.</i>"""
-
-                if cid not in sent_chat_ids:
-                    if send_telegram_message(msg, cid):
-                        any_delivered = True
-                        sent_chat_ids.add(cid)
-
-                # SÄULE 7: Execution-Mode & Spooler-Queue Brandmauer
+                # SCHRITT A (SÄULE 7): Execution-First Spooling (Maschine vor Mensch)
                 for acc, account_type in matched_accounts:
                     if should_spool_signal(acc, account_type, is_crypto):
                         broker_acc = acc.get("broker_account_id") or acc.get("broker_account") or "AUTO_ROUTED"
@@ -2506,6 +2443,80 @@ def run_watchlist_entry_screener():
                         if atomic_write_json(final_path, signal_payload):
                             any_delivered = True
                             log(f"✅ Signal für {sym_u} (Konto: {acc.get('name')}) atomar in Spooler-Queue abgelegt.")
+
+                # SCHRITT B (SÄULE 9): Selektiver Telegram-Versand (Unterdrückung des SEMI_AUTO-Doppel-Pings)
+                non_semi_accounts = [
+                    (acc, a_type)
+                    for acc, a_type in matched_accounts
+                    if not (
+                        str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO"
+                        and a_type in ("apex", "eod_futures", "ftmo")
+                        and not is_crypto
+                    )
+                ]
+
+                if non_semi_accounts:
+                    header, account_badges = get_telegram_header_and_badges(non_semi_accounts, is_crypto, is_short)
+                    if is_other_deriv:
+                        header = "🧪 INVARIX LABOR ALERT (PHASE 7 QUARANTÄNE)"
+                        
+                    accounts_str = "\n".join(account_badges)
+                    
+                    has_prop = any(a_type in ["apex", "eod_futures", "ftmo"] for acc, a_type in non_semi_accounts)
+                    has_private = any(a_type == "private" for acc, a_type in non_semi_accounts)
+                    
+                    routing_blocks = []
+                    
+                    if is_prop_future:
+                        routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (Apex / MFFU EOD)]\nℹ️ <i>Auch zulässig für: [👤 Privates Futures-Depot]</i>")
+                    elif is_prop_forex:
+                        routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (FTMO)]\nℹ️ <i>Auch zulässig für: [👤 Privates Devisen-Depot]</i>")
+                    elif is_other_deriv:
+                        routing_blocks.append("🎯 Status: [🧪 EXPERIMENT / LABOR]\n⚠️ Streng defensiv handeln! Nicht für Prop-Accounts freigegeben.")
+                    else:
+                        if has_prop:
+                            routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [🏢 Prop-Desk (Apex / FTMO)]\n⚠️ <i>Streng limitiert auf freigegebenen Master-Kader</i>")
+                        if has_private:
+                            routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [👤 Privates Depot]\nℹ️ <i>Freies Sizing nach Kontogröße & Risiko</i>")
+                        if not routing_blocks:
+                            routing_blocks.append("🎯 <b>Empfohlenes Setup:</b> [Allgemein]")
+                        
+                    routing_str = "\n\n".join(routing_blocks)
+                    if any(str(acc.get("execution_mode", "")).strip().upper() == "LIVE_AUTO" for acc, a_type in non_semi_accounts):
+                        exec_mode_str = "⚡ <b>Ausführung:</b> 🟢 LIVE-AUTO aktiviert"
+                    elif any(str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO" for acc, a_type in non_semi_accounts):
+                        exec_mode_str = "⚡ <b>Ausführung:</b> 🟡 SEMI-AUTO (1-Tap-Freigabe über Ops-Bot)"
+                    else:
+                        exec_mode_str = "⚡ <b>Ausführung:</b> 🔵 Co-Pilot (Manuelle Orderaufgabe)"
+                    limit_label = "Max. Kaufkurs" if not is_short else "Min. Verkaufskurs"
+
+                    tp_display = "Kein TP (Offener Trend-Runner)" if eff_tp <= 0.0 else format_price(eff_tp, sym_u)
+
+                    msg = f"""<b>{header} — {html.escape(display_name)}</b>
+
+{routing_str}
+{exec_mode_str}
+
+<b>Konten:</b>
+{accounts_str}
+
+<b>Richtung:</b> {sig_dir_str}
+<b>Setup:</b> {setup_name}
+<b>Signal-Score:</b> {score} / 100
+<b>Timeframe:</b> {tf}
+
+<b>Trigger-Kurs:</b> {format_price(c_p, sym_u)}
+🎯 <b>{limit_label} (CRV ≥ 1.25):</b> {format_price(max_slip_price, sym_u)}
+🛑 <b>Stop-Loss:</b> {format_price(sl, sym_u)}
+🎯 <b>Take-Profit:</b> {tp_display}
+
+<b>Handelszeit:</b> Session aktiv
+⚠️ <i>Rules Never Bend — Prüfe Spread vor Orderaufgabe.</i>"""
+
+                    if cid not in sent_chat_ids:
+                        if send_telegram_message(msg, cid):
+                            any_delivered = True
+                            sent_chat_ids.add(cid)
 
             # Säule 8: Sofort-Flush (Transaktionale Persistenz) & Inbox-Producer
             if any_delivered:
@@ -3665,6 +3676,232 @@ def run_tests():
             all_passed = False
     except Exception as e:
         log(f"[FAIL] US-Feiertags- & Early-Close-Guard (Fehler: {e})")
+        all_passed = False
+
+    # 26. TEST: EXECUTION-FIRST SPOOLING & SEMI_AUTO DOPPEL-PING-UNTERDRÜCKUNG
+    t26_s1_ok = False
+    t26_s2_ok = False
+    t26_error = None
+
+    old_users_26 = globals().get("USERS_DIR")
+    old_pending_26 = PENDING_SIGNALS_DIR
+    old_processing_26 = PROCESSING_SIGNALS_DIR
+    old_awaiting_26 = globals().get("AWAITING_APPROVAL_DIR")
+    old_state_26 = globals().get("ALERT_STATE_FILE")
+    old_inbox_26 = globals().get("SIGNAL_INBOX_FILE")
+    old_ny_26 = globals().get("get_ny_now")
+    old_ber_26 = globals().get("get_berlin_now")
+    old_send_tg_26 = globals().get("send_telegram_message")
+    old_yf_download_26 = yf.download
+    old_mem_locks_26 = set(_IN_MEMORY_LOCKS)
+
+    t26_root = tempfile.mkdtemp(prefix="test26_")
+    t26_users = os.path.join(t26_root, "users")
+    t26_user_dir = os.path.join(t26_users, "test_tenant")
+    t26_pending = os.path.join(t26_root, "signals", "01_pending")
+    t26_processing = os.path.join(t26_root, "signals", "02_processing")
+    t26_awaiting = os.path.join(t26_root, "signals", "05_awaiting_approval")
+    t26_state_dir = os.path.join(t26_root, "state")
+    t26_state_file = os.path.join(t26_state_dir, "alert_state.json")
+    t26_inbox_file = os.path.join(t26_state_dir, "signal_inbox.json")
+
+    try:
+        os.makedirs(t26_user_dir, exist_ok=True)
+        os.makedirs(t26_pending, exist_ok=True)
+        os.makedirs(t26_processing, exist_ok=True)
+        os.makedirs(t26_awaiting, exist_ok=True)
+        os.makedirs(t26_state_dir, exist_ok=True)
+
+        globals()["USERS_DIR"] = t26_users
+        PENDING_SIGNALS_DIR = t26_pending
+        PROCESSING_SIGNALS_DIR = t26_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t26_awaiting
+        globals()["ALERT_STATE_FILE"] = t26_state_file
+        globals()["SIGNAL_INBOX_FILE"] = t26_inbox_file
+
+        try:
+            t26_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t26_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t26_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t26_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        t26_dt_ny = datetime.datetime(2026, 11, 10, 10, 2, 0, tzinfo=t26_tz_ny)
+        t26_dt_ber = datetime.datetime(2026, 11, 10, 16, 2, 0, tzinfo=t26_tz_ber)
+        globals()["get_ny_now"] = lambda: t26_dt_ny
+        globals()["get_berlin_now"] = lambda: t26_dt_ber
+
+        t26_idx = pd.date_range(
+            end=datetime.datetime(2026, 11, 10, 14, 0, tzinfo=datetime.timezone.utc),
+            periods=220,
+            freq="1h",
+        )
+        t26_closes = [19000.0 + i * 5.0 for i in range(200)] + [
+            20005.0, 20018.0, 20030.0, 20045.0, 20060.0, 20075.0, 20090.0, 20105.0, 20115.0, 20120.0,
+            20110.0, 20095.0, 20080.0, 20065.0, 20050.0, 20040.0, 20030.0, 20022.0, 20018.0, 20015.0,
+        ]
+        t26_highs = [c + 5.0 for c in t26_closes]
+        t26_lows = [c - 5.0 for c in t26_closes]
+        for k_idx in range(196, 220):
+            t26_lows[k_idx] = max(t26_lows[k_idx], 19985.0)
+        t26_highs[209] = 20135.0
+        t26_df_nq = pd.DataFrame(
+            {"Open": t26_closes, "High": t26_highs, "Low": t26_lows, "Close": t26_closes, "Volume": [1000] * 220},
+            index=t26_idx,
+        )
+
+        def _mock_yf_download_26(tickers, *args, **kwargs):
+            syms = [tickers] if isinstance(tickers, str) else list(tickers)
+            if len(syms) == 1 and str(syms[0]).strip().upper() == "NQ=F":
+                return t26_df_nq.copy()
+            return pd.DataFrame()
+
+        yf.download = _mock_yf_download_26
+
+        tg_calls_26 = []
+
+        def _mock_send_tg_26(message: str, chat_id_target=None) -> bool:
+            pending_snapshot = sorted(
+                f for f in os.listdir(t26_pending) if f.endswith(".json") and not f.startswith(".")
+            )
+            tg_calls_26.append({
+                "ts": time.monotonic(),
+                "chat_id": chat_id_target,
+                "message": message,
+                "pending_files_at_call": pending_snapshot,
+            })
+            return True
+
+        globals()["send_telegram_message"] = _mock_send_tg_26
+
+        atomic_write_json(
+            os.path.join(t26_user_dir, "user_profile.json"),
+            {"telegram_chat_id": "999000111"},
+        )
+
+        # Szenario 1: Reines SEMI_AUTO-Prop-Konto -> Spooler-Datei ja, Telegram 0x, Idempotenz-State geschrieben
+        _IN_MEMORY_LOCKS.clear()
+        atomic_write_json(
+            os.path.join(t26_user_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "mffu_semi": {
+                        "id": "mffu_semi",
+                        "name": "MFFU Semi-Auto Desk",
+                        "account_type": "eod_futures",
+                        "execution_mode": "SEMI_AUTO",
+                        "exit_profile": "eod_futures",
+                        "broker_account_id": "MFFU_SEMI_1",
+                        "tickers": ["NQ=F"],
+                        "direction": "both",
+                        "min_score": 60,
+                        "allowed_setups": ["A", "B"],
+                    }
+                }
+            },
+        )
+
+        run_watchlist_entry_screener()
+
+        s1_pending_files = [f for f in os.listdir(t26_pending) if f.endswith(".json") and not f.startswith(".")]
+        s1_state = safe_load_json(t26_state_file, default={})
+        s1_has_candle_key = any(k.startswith("entry_NQ=F_1h_") and v is True for k, v in s1_state.items())
+        s1_has_bucket_key = any(k.startswith("bucket_NQ=F_1h_") and v is True for k, v in s1_state.items())
+        t26_s1_ok = (
+            len(s1_pending_files) == 1
+            and len(tg_calls_26) == 0
+            and s1_has_candle_key
+            and s1_has_bucket_key
+        )
+
+        # Szenario 2: Gemischtes Setup (SEMI_AUTO-Prop + CO_PILOT-Privat) -> Execution-First & kein SEMI_AUTO im Text
+        for f_name in os.listdir(t26_pending):
+            os.remove(os.path.join(t26_pending, f_name))
+        if os.path.exists(t26_state_file):
+            os.remove(t26_state_file)
+        if os.path.exists(t26_inbox_file):
+            os.remove(t26_inbox_file)
+        tg_calls_26.clear()
+        _IN_MEMORY_LOCKS.clear()
+
+        atomic_write_json(
+            os.path.join(t26_user_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "mffu_semi": {
+                        "id": "mffu_semi",
+                        "name": "MFFU Semi-Auto Desk",
+                        "account_type": "eod_futures",
+                        "execution_mode": "SEMI_AUTO",
+                        "exit_profile": "eod_futures",
+                        "broker_account_id": "MFFU_SEMI_1",
+                        "tickers": ["NQ=F"],
+                        "direction": "both",
+                        "min_score": 60,
+                        "allowed_setups": ["A", "B"],
+                    },
+                    "priv_copilot": {
+                        "id": "priv_copilot",
+                        "name": "Privat Co-Pilot Desk",
+                        "account_type": "private",
+                        "execution_mode": "CO_PILOT",
+                        "exit_profile": "private_alpha",
+                        "broker_profile": "Interactive Brokers",
+                        "tickers": ["NQ=F"],
+                        "direction": "both",
+                        "min_score": 60,
+                        "allowed_setups": ["A", "B"],
+                    },
+                }
+            },
+        )
+
+        run_watchlist_entry_screener()
+
+        s2_pending_files = [f for f in os.listdir(t26_pending) if f.endswith(".json") and not f.startswith(".")]
+        s2_exec_first = (
+            len(tg_calls_26) == 1
+            and len(tg_calls_26[0]["pending_files_at_call"]) == 1
+            and tg_calls_26[0]["chat_id"] == "999000111"
+        )
+        s2_msg = tg_calls_26[0]["message"] if len(tg_calls_26) == 1 else ""
+        s2_msg_filtered = (
+            "Privat Co-Pilot Desk" in s2_msg
+            and "MFFU Semi-Auto Desk" not in s2_msg
+            and "SEMI-AUTO" not in s2_msg
+        )
+        t26_s2_ok = len(s2_pending_files) == 1 and s2_exec_first and s2_msg_filtered
+
+    except Exception as e:
+        t26_error = e
+    finally:
+        if old_users_26 is not None:
+            globals()["USERS_DIR"] = old_users_26
+        PENDING_SIGNALS_DIR = old_pending_26
+        PROCESSING_SIGNALS_DIR = old_processing_26
+        if old_awaiting_26 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_26
+        if old_state_26 is not None:
+            globals()["ALERT_STATE_FILE"] = old_state_26
+        if old_inbox_26 is not None:
+            globals()["SIGNAL_INBOX_FILE"] = old_inbox_26
+        if old_ny_26 is not None:
+            globals()["get_ny_now"] = old_ny_26
+        if old_ber_26 is not None:
+            globals()["get_berlin_now"] = old_ber_26
+        if old_send_tg_26 is not None:
+            globals()["send_telegram_message"] = old_send_tg_26
+        yf.download = old_yf_download_26
+        _IN_MEMORY_LOCKS.clear()
+        _IN_MEMORY_LOCKS.update(old_mem_locks_26)
+        import shutil
+        shutil.rmtree(t26_root, ignore_errors=True)
+
+    if t26_error is None and t26_s1_ok and t26_s2_ok:
+        log("[PASS] Execution-First Spooling & SEMI_AUTO Doppel-Ping-Unterdrueckung")
+    else:
+        err_suffix_26 = f" | Fehler: {t26_error}" if t26_error is not None else ""
+        log(f"[FAIL] Execution-First Spooling & SEMI_AUTO Doppel-Ping-Unterdrueckung (S1:{t26_s1_ok}, S2:{t26_s2_ok}){err_suffix_26}")
         all_passed = False
 
     log("================================================================================")
