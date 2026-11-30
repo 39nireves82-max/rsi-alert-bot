@@ -64,6 +64,8 @@ TELEGRAM_TOKEN = (
     or os.getenv("BOT_TOKEN")
 )
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("CHAT_ID")
+SWING_SEMI_AUTO_BOT_TOKEN = (os.getenv("SWING_SEMI_AUTO_BOT_TOKEN") or os.getenv("SWING_BOT_TOKEN") or "").strip()
+SWING_SEMI_AUTO_BOT_USERNAME = (os.getenv("SWING_SEMI_AUTO_BOT_USERNAME") or os.getenv("SWING_BOT_USERNAME") or "").strip().lstrip("@")
 POLLING_INTERVAL = int(os.getenv("POLLING_INTERVAL", 60))
 
 TICKER_FILE = _resolve_dir(
@@ -115,6 +117,26 @@ AWAITING_APPROVAL_DIR = _resolve_dir(
         "/app/signals/05_awaiting_approval",
         "/data/signals/05_awaiting_approval",
         os.path.join(PARENT_DIR, "Trading Dashboard", "signals", "05_awaiting_approval"),
+    ],
+    create_if_missing=True,
+)
+EXECUTED_SIGNALS_DIR = _resolve_dir(
+    "INVARIX_EXECUTED_DIR",
+    [
+        os.path.join(BASE_DIR, "signals", "03_executed"),
+        "/app/signals/03_executed",
+        "/data/signals/03_executed",
+        os.path.join(PARENT_DIR, "Trading Dashboard", "signals", "03_executed"),
+    ],
+    create_if_missing=True,
+)
+REJECTED_SIGNALS_DIR = _resolve_dir(
+    "INVARIX_REJECTED_DIR",
+    [
+        os.path.join(BASE_DIR, "signals", "04_rejected"),
+        "/app/signals/04_rejected",
+        "/data/signals/04_rejected",
+        os.path.join(PARENT_DIR, "Trading Dashboard", "signals", "04_rejected"),
     ],
     create_if_missing=True,
 )
@@ -500,6 +522,1103 @@ def send_telegram_message(message: str, chat_id_target=TELEGRAM_CHAT_ID) -> bool
     if any_success:
         log(f"\n✅ Alarm-Nachricht an Empfänger ({len(chat_ids)} konfiguriert) gesendet!")
     return any_success
+
+
+def swing_bot_api_request(method: str, payload: dict, timeout: tuple = (3.05, 8.0)) -> tuple[int, dict]:
+    """Kapselt Telegram-API-Aufrufe für den isolierten Swing Semi-Auto Bot ohne Token-Klartext im Log."""
+    token = (SWING_SEMI_AUTO_BOT_TOKEN or "").strip()
+    if not token:
+        return 0, {}
+
+    method_clean = str(method or "").strip().lstrip("/")
+    if not method_clean:
+        return 0, {}
+
+    url = f"https://api.telegram.org/bot{token}/{method_clean}"
+    try:
+        response = requests.post(url, json=payload or {}, timeout=timeout)
+        try:
+            resp_json = response.json()
+            if not isinstance(resp_json, dict):
+                resp_json = {}
+        except Exception:
+            resp_json = {}
+        return int(response.status_code), resp_json
+    except Exception as e:
+        safe_err = str(e).replace(token, "***")
+        log(f"⚠️ Swing-Bot API-Fehler ({method_clean}): {type(e).__name__}: {safe_err}")
+        return 0, {}
+
+
+def calculate_swing_semi_auto_sizing(acc: dict, sym_u: str, entry_price: float, sl_price: float) -> dict:
+    """Berechnet Stückzahl, geplantes Risiko (€), FX-Kurs und geschätzte Broker-Gebühren für Swing Semi-Auto."""
+    raw_cap = acc.get("account_size")
+    if raw_cap is None or str(raw_cap).strip() == "":
+        raw_cap = acc.get("capital")
+    try:
+        acc_size = float(raw_cap) if raw_cap is not None and str(raw_cap).strip() != "" else 10000.0
+    except (TypeError, ValueError):
+        acc_size = 10000.0
+    if acc_size <= 0.0:
+        acc_size = 10000.0
+
+    raw_risk = acc.get("risk_pct", 1.0)
+    try:
+        risk_pct = float(raw_risk) if raw_risk is not None and str(raw_risk).strip() != "" else 1.0
+    except (TypeError, ValueError):
+        risk_pct = 1.0
+    if risk_pct <= 0.0:
+        risk_pct = 1.0
+
+    broker_profile = str(acc.get("broker_profile") or "").strip()
+    sym_clean = str(sym_u or "").strip().upper()
+
+    if sym_clean.endswith((".DE", ".F", ".MU", ".AS", "-EUR")):
+        currency = "EUR"
+        fx_rate = 1.0
+    elif sym_clean.endswith((".SW", "-CHF")):
+        currency = "CHF"
+        fx_px = get_current_price("EURCHF=X")
+        fx_rate = (1.0 / fx_px) if fx_px > 0.0 else 1.06
+    elif sym_clean.endswith((".L", "-GBP")):
+        currency = "GBP"
+        fx_px = get_current_price("EURGBP=X")
+        fx_rate = (1.0 / fx_px) if fx_px > 0.0 else 1.17
+    else:
+        currency = "USD"
+        fx_px = get_current_price("EURUSD=X")
+        fx_rate = (1.0 / fx_px) if fx_px > 0.0 else 0.92
+
+    entry_f = float(entry_price or 0.0)
+    sl_f = float(sl_price or 0.0)
+    loss_per_share_eur = abs(entry_f - sl_f) * fx_rate
+    entry_eur = entry_f * fx_rate
+
+    if entry_f <= 0.0 or loss_per_share_eur <= 0.0 or entry_eur <= 0.0:
+        return {
+            "qty": 0.0,
+            "planned_risk_eur": 0.0,
+            "est_fees_eur": 0.0,
+            "fx_rate": round(fx_rate, 6),
+            "currency": currency,
+            "account_size": acc_size,
+            "risk_pct": risk_pct,
+            "broker_profile": broker_profile,
+        }
+
+    bp_low = broker_profile.lower()
+
+    def _estimate_fees_eur(notional_eur: float) -> float:
+        if "1.49% spread" in bp_low or "bitpanda retail" in bp_low:
+            return max(2.0, notional_eur * 0.0199)
+        if "bitpanda fusion" in bp_low or "0.10%" in bp_low:
+            return notional_eur * 0.0010
+        if "0.25% gebühr" in bp_low or "0.25%" in bp_low:
+            return notional_eur * 0.0025
+        if "bybit" in bp_low or "0.06%" in bp_low:
+            return notional_eur * 0.0006
+        if "interactive" in bp_low or "flatex" in bp_low or "aktien broker" in bp_low:
+            return 2.0
+        return 0.0
+
+    target_risk_eur = acc_size * (risk_pct / 100.0)
+    prelim_qty = min(target_risk_eur / loss_per_share_eur, acc_size / entry_eur)
+    prelim_fees_eur = _estimate_fees_eur(prelim_qty * entry_eur)
+    adjusted_target_risk = max(0.0, target_risk_eur - prelim_fees_eur)
+
+    raw_qty = min(adjusted_target_risk / loss_per_share_eur, acc_size / entry_eur)
+    qty = round(raw_qty, 2)
+    if qty < 0.01:
+        qty = 0.0
+
+    planned_risk_eur = round(abs(entry_f - sl_f) * qty * fx_rate, 2) if qty >= 0.01 else 0.0
+    est_fees_eur = round(_estimate_fees_eur(qty * entry_eur), 2) if qty >= 0.01 else 0.0
+
+    return {
+        "qty": qty,
+        "planned_risk_eur": planned_risk_eur,
+        "est_fees_eur": est_fees_eur,
+        "fx_rate": round(fx_rate, 6),
+        "currency": currency,
+        "account_size": acc_size,
+        "risk_pct": risk_pct,
+        "broker_profile": broker_profile,
+    }
+
+
+def dispatch_swing_semi_auto_stage1(
+    uname: str,
+    cid: str,
+    acc: dict,
+    acc_key: str,
+    sym_u: str,
+    ticker_name: str,
+    sig_dir_str: str,
+    setup_type: str,
+    score: int,
+    tf: str,
+    c_p: float,
+    sl: float,
+    eff_tp: float,
+    raw_tp_for_crv: float,
+    max_slip_price: float,
+    atr_days: float,
+    alert_state: dict,
+    alert_state_file: str,
+) -> bool:
+    """Parkt ein Swing Semi-Auto Signal atomar und versendet die interaktive Stage-1-Setup-Karte."""
+    if not SWING_SEMI_AUTO_BOT_TOKEN or not str(cid or "").strip():
+        return False
+
+    sizing = calculate_swing_semi_auto_sizing(acc, sym_u, c_p, sl)
+    qty = float(sizing.get("qty", 0.0))
+    if qty < 0.01:
+        return False
+
+    now_ts = time.time()
+    approval_id = uuid.uuid4().hex[:12]
+    expires_at = now_ts + 2700.0
+
+    setup_code = str(setup_type or "A").strip().upper().replace("SETUP_", "")
+    account_name = str(acc.get("name") or acc_key or "Privat-Swing").strip()
+    broker_profile = str(sizing.get("broker_profile") or acc.get("broker_profile") or "").strip()
+    exit_profile, exit_mode = resolve_account_exit_mode(acc, "private", setup_code, sym_u)
+
+    safe_sym = str(sym_u).strip().upper().replace("=", "_").replace("/", "_")
+    safe_acc_key = str(acc_key or acc.get("id") or "swing").strip().replace("/", "_").replace(" ", "_")
+    sig_filename = f"sig_swing_{int(now_ts)}_{uname}_{safe_acc_key}_{safe_sym}.json"
+    sig_path = os.path.join(AWAITING_APPROVAL_DIR, sig_filename)
+
+    payload = {
+        "flow_type": "SWING_SEMI_AUTO",
+        "action": "ENTRY",
+        "status": "AWAITING_APPROVAL",
+        "approval_id": approval_id,
+        "expires_at": expires_at,
+        "username": uname,
+        "chat_id": str(cid).strip(),
+        "lab_account_id": acc_key,
+        "account_name": account_name,
+        "broker_profile": broker_profile,
+        "exit_profile": exit_profile,
+        "exit_mode": exit_mode,
+        "symbol": sym_u,
+        "name": ticker_name,
+        "direction": sig_dir_str,
+        "setup_type": f"SETUP_{setup_code}",
+        "score": int(score),
+        "timeframe": tf,
+        "entry": c_p,
+        "sl_price": sl,
+        "tp_price": eff_tp,
+        "initial_tp_for_crv": raw_tp_for_crv,
+        "max_limit_price": max_slip_price,
+        "atr_days": float(atr_days),
+        "qty": qty,
+        "fx_rate": float(sizing["fx_rate"]),
+        "est_fees_eur": float(sizing["est_fees_eur"]),
+        "planned_risk_eur": float(sizing["planned_risk_eur"]),
+        "currency": sizing["currency"],
+        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+    }
+
+    if not atomic_write_json(sig_path, payload):
+        return False
+
+    try:
+        berlin_tz = zoneinfo.ZoneInfo("Europe/Berlin")
+    except Exception:
+        berlin_tz = get_berlin_now().tzinfo
+    expires_dt = datetime.datetime.fromtimestamp(expires_at, tz=berlin_tz)
+    tz_label = "MESZ" if (expires_dt.dst() and expires_dt.dst().total_seconds() > 0) else "MEZ"
+    expires_str = f"{expires_dt.strftime('%H:%M')} Uhr {tz_label}"
+
+    display_name = f"{sym_u} ({ticker_name})" if ticker_name and ticker_name != sym_u else sym_u
+    is_short_dir = str(sig_dir_str).strip().upper() == "SHORT"
+    limit_label = "Min. Verkaufskurs" if is_short_dir else "Max. Kaufkurs"
+    tp_display = "Kein TP (Offener Trend-Runner)" if eff_tp <= 0.0 else format_price(eff_tp, sym_u)
+    setup_label = f"Setup {setup_code} {'Trend-Pullback' if setup_code == 'B' else 'Reversal'}"
+
+    card_text = "\n".join([
+        f"🟡 <b>INVARIX SWING SEMI-AUTO — {html.escape(display_name)}</b>",
+        "",
+        f"<b>Konto:</b> {html.escape(account_name)}",
+        f"<b>Richtung:</b> {html.escape(str(sig_dir_str))}",
+        f"<b>Setup:</b> {html.escape(setup_label)}",
+        f"<b>Score:</b> {int(score)} / 100",
+        f"<b>Timeframe:</b> {html.escape(str(tf))}",
+        "",
+        f"<b>Empf. Stückzahl:</b> {qty:.2f}",
+        f"<b>Geplantes Risiko €:</b> {float(sizing['planned_risk_eur']):.2f} €",
+        f"<b>Trigger-Kurs:</b> {format_price(c_p, sym_u)}",
+        f"🎯 <b>{limit_label} (CRV ≥ 1.25):</b> {format_price(max_slip_price, sym_u)}",
+        f"🛑 <b>Stop-Loss:</b> {format_price(sl, sym_u)}",
+        f"🎯 <b>Take-Profit:</b> {tp_display}",
+        "",
+        f"⏳ <b>Gültig bis:</b> {expires_str}",
+        "⚠️ <i>Order manuell beim Broker ausführen und anschließend Fill-Kurs quittieren.</i>",
+    ])
+
+    msg_payload = {
+        "chat_id": str(cid).strip(),
+        "text": card_text,
+        "parse_mode": "HTML",
+        "reply_markup": {
+            "inline_keyboard": [
+                [
+                    {
+                        "text": "✅ Ausgeführt (Fill-Kurs eingeben)",
+                        "callback_data": f"swing_fill:{approval_id}",
+                    }
+                ],
+                [
+                    {
+                        "text": "❌ Verwerfen",
+                        "callback_data": f"swing_rej:{approval_id}",
+                    }
+                ],
+            ]
+        },
+    }
+
+    status_code, resp_json = swing_bot_api_request("sendMessage", msg_payload)
+    if status_code == 200 and resp_json.get("ok", True):
+        msg_id = (resp_json.get("result") or {}).get("message_id")
+        if msg_id is not None:
+            payload["telegram_message_id"] = msg_id
+            atomic_write_json(sig_path, payload)
+        log(f"✅ Swing Semi-Auto Stage-1 Karte für {sym_u} ({account_name}) versendet (approval_id={approval_id}).")
+        return True
+
+    if os.path.exists(sig_path):
+        try:
+            os.remove(sig_path)
+        except OSError:
+            pass
+
+    if status_code == 403:
+        hint_key = f"swing_bot_start_hint_{str(cid).strip()}"
+        if isinstance(alert_state, dict) and not alert_state.get(hint_key):
+            bot_ref = f"@{SWING_SEMI_AUTO_BOT_USERNAME}" if SWING_SEMI_AUTO_BOT_USERNAME else "den INVARIX Swing Semi-Auto Bot"
+            hint_msg = (
+                f"ℹ️ <b>SWING SEMI-AUTO BOT AKTIVIERUNG ERFORDERLICH</b>\n\n"
+                f"Für dein Konto <b>{html.escape(account_name)}</b> liegt ein Swing-Setup ({html.escape(display_name)}) vor, "
+                f"aber {html.escape(bot_ref)} darf dir noch keine Nachrichten senden.\n\n"
+                f"👉 Bitte öffne {html.escape(bot_ref)} in Telegram und sende einmalig <code>/start</code>."
+            )
+            if send_telegram_message(hint_msg, cid):
+                alert_state[hint_key] = True
+                if alert_state_file:
+                    atomic_write_json(alert_state_file, alert_state)
+        return False
+
+    log(f"⚠️ Swing Semi-Auto Stage-1 Versand für {sym_u} ({account_name}) fehlgeschlagen (HTTP {status_code}).")
+    return False
+
+
+SWING_JOURNAL_COLUMNS = [
+    "id", "account_name", "entry_date", "exit_date", "symbol", "name", "direction",
+    "signal_price", "entry_price", "currency", "fx_rate", "position_size", "contract_type",
+    "point_value", "base_currency", "invest_eur", "sl_price", "current_sl", "tp_price",
+    "planned_risk_eur", "current_risk_eur", "est_fees_eur", "master_score", "setup_type",
+    "mc_robustness", "atr_days", "exit_mode", "status", "exit_price", "pnl_eur", "pnl_pct",
+    "r_multiple", "exit_reason", "notes", "strategy_version", "execution_type",
+]
+
+_SWING_BOT_POLL_OFFSET = None
+_SWING_BOT_BOOTSTRAPPED = False
+
+
+def _estimate_swing_fees_eur(broker_profile: str, notional_eur: float) -> float:
+    """Schätzt Broker-Gebühren in EUR analog zum Dashboard und Stage-1-Sizing."""
+    bp_low = str(broker_profile or "").strip().lower()
+    if "1.49% spread" in bp_low or "bitpanda retail" in bp_low:
+        return max(2.0, notional_eur * 0.0199)
+    if "bitpanda fusion" in bp_low or "0.10%" in bp_low:
+        return notional_eur * 0.0010
+    if "0.25% gebühr" in bp_low or "0.25%" in bp_low:
+        return notional_eur * 0.0025
+    if "bybit" in bp_low or "0.06%" in bp_low:
+        return notional_eur * 0.0006
+    if "interactive" in bp_low or "flatex" in bp_low or "aktien broker" in bp_low:
+        return 2.0
+    return 0.0
+
+
+def _book_swing_semi_auto_trade_to_journal(
+    sig_data: dict,
+    fill_price: float,
+    final_exit_mode: str,
+    notes: str = "",
+) -> tuple[bool, str, dict]:
+    """Bucht einen quittierten Swing Semi-Auto Trade atomar mit exakt 36 Spalten in trade_journal.csv."""
+    username = str(sig_data.get("username") or "").strip()
+    if not username:
+        return False, "", {}
+
+    user_dir = os.path.join(USERS_DIR, username)
+    os.makedirs(user_dir, exist_ok=True)
+    journal_file = os.path.join(user_dir, "trade_journal.csv")
+
+    sym_u = str(sig_data.get("symbol") or "").strip().upper()
+    ticker_name = str(sig_data.get("name") or sym_u).strip()
+    account_name = str(sig_data.get("account_name") or sig_data.get("lab_account_id") or "Privat-Swing").strip()
+    raw_dir = str(sig_data.get("direction") or "LONG").strip().upper()
+    direction_csv = "Short" if raw_dir == "SHORT" else "Long"
+
+    qty = float(sig_data.get("qty") or 0.0)
+    fill_f = float(fill_price)
+    signal_price = float(sig_data.get("entry") or fill_f)
+    sl_price = float(sig_data.get("sl_price") or 0.0)
+    raw_tp_price = float(sig_data.get("tp_price") or 0.0)
+    booked_tp = 0.0 if final_exit_mode in ["ALPHA_CASHFLOW", "HOME_RUN_TREND"] else raw_tp_price
+
+    fx_rate = float(sig_data.get("fx_rate") or 1.0)
+    if fx_rate <= 0.0:
+        fx_rate = 1.0
+    currency = str(sig_data.get("currency") or "USD").strip().upper()
+    broker_profile = str(sig_data.get("broker_profile") or "").strip()
+
+    invest_eur = round(fill_f * qty * fx_rate, 2)
+    planned_risk_eur = round(abs(fill_f - sl_price) * qty * fx_rate, 2)
+    current_risk_eur = planned_risk_eur
+    est_fees_eur = round(_estimate_swing_fees_eur(broker_profile, invest_eur), 2)
+
+    approval_id = str(sig_data.get("approval_id") or uuid.uuid4().hex[:8]).strip()
+    trade_id = f"SWING_{int(time.time())}_{approval_id}"
+    entry_date_str = get_berlin_now().strftime("%d/%m/%Y %H:%M")
+
+    new_row = {
+        "id": trade_id,
+        "account_name": account_name,
+        "entry_date": entry_date_str,
+        "exit_date": "",
+        "symbol": sym_u,
+        "name": ticker_name,
+        "direction": direction_csv,
+        "signal_price": signal_price,
+        "entry_price": fill_f,
+        "currency": currency,
+        "fx_rate": fx_rate,
+        "position_size": qty,
+        "contract_type": "Shares",
+        "point_value": 1.0,
+        "base_currency": "EUR",
+        "invest_eur": invest_eur,
+        "sl_price": sl_price,
+        "current_sl": sl_price,
+        "tp_price": booked_tp,
+        "planned_risk_eur": planned_risk_eur,
+        "current_risk_eur": current_risk_eur,
+        "est_fees_eur": est_fees_eur,
+        "master_score": int(sig_data.get("score") or 0),
+        "setup_type": str(sig_data.get("setup_type") or "SETUP_A"),
+        "mc_robustness": "",
+        "atr_days": float(sig_data.get("atr_days") or 10.0),
+        "exit_mode": final_exit_mode,
+        "status": "OPEN",
+        "exit_price": 0.0,
+        "pnl_eur": 0.0,
+        "pnl_pct": 0.0,
+        "r_multiple": 0.0,
+        "exit_reason": "",
+        "notes": notes,
+        "strategy_version": "v1.0.0",
+        "execution_type": "SWING_SEMI_AUTO",
+    }
+
+    try:
+        with file_lock(journal_file, timeout=5.0):
+            if os.path.exists(journal_file) and os.path.getsize(journal_file) > 0:
+                df_existing = pd.read_csv(journal_file)
+            else:
+                df_existing = pd.DataFrame(columns=SWING_JOURNAL_COLUMNS)
+
+            ordered_cols = list(SWING_JOURNAL_COLUMNS) + [
+                c for c in df_existing.columns if c not in SWING_JOURNAL_COLUMNS
+            ]
+            if df_existing.empty:
+                df_out = pd.DataFrame([new_row], columns=ordered_cols)
+            else:
+                for col in ordered_cols:
+                    if col not in df_existing.columns:
+                        df_existing[col] = ""
+                df_out = pd.concat([df_existing, pd.DataFrame([new_row])], ignore_index=True)[ordered_cols]
+
+            target_dir = os.path.dirname(os.path.abspath(journal_file))
+            fd, tmp_csv = tempfile.mkstemp(prefix=".tmp_journal_", suffix=".csv", dir=target_dir)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                    df_out.to_csv(f, index=False)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_csv, journal_file)
+            except Exception:
+                if os.path.exists(tmp_csv):
+                    try:
+                        os.remove(tmp_csv)
+                    except OSError:
+                        pass
+                raise
+        return True, trade_id, new_row
+    except Exception as e:
+        log(f"❌ Fehler beim atomaren Buchen des Swing-Trades '{sym_u}' in '{journal_file}': {e}")
+        return False, "", {}
+
+
+def _iter_swing_approval_files() -> list[tuple[str, dict]]:
+    """Liefert alle aktiven SWING_SEMI_AUTO-Signaldateien aus AWAITING_APPROVAL_DIR."""
+    results: list[tuple[str, dict]] = []
+    if not AWAITING_APPROVAL_DIR or not os.path.isdir(AWAITING_APPROVAL_DIR):
+        return results
+    try:
+        entries = sorted(os.listdir(AWAITING_APPROVAL_DIR))
+    except OSError:
+        return results
+
+    for fname in entries:
+        if fname.startswith(".") or not fname.endswith(".json"):
+            continue
+        fpath = os.path.join(AWAITING_APPROVAL_DIR, fname)
+        if not os.path.isfile(fpath):
+            continue
+        data = safe_load_json(fpath, default={})
+        if isinstance(data, dict) and data.get("flow_type") == "SWING_SEMI_AUTO":
+            results.append((fpath, data))
+    return results
+
+
+def _find_swing_signal_by_approval_id(approval_id: str) -> tuple[str | None, dict | None]:
+    target_id = str(approval_id or "").strip()
+    if not target_id:
+        return None, None
+    for fpath, data in _iter_swing_approval_files():
+        if str(data.get("approval_id") or "").strip() == target_id:
+            return fpath, data
+    return None, None
+
+
+def _move_swing_signal_atomic(src_path: str, dest_dir: str, updated_payload: dict) -> bool:
+    """Verschiebt eine Swing-Signaldatei EXDEV-sicher und atomar in das Zielverzeichnis."""
+    os.makedirs(dest_dir, exist_ok=True)
+    dest_path = os.path.join(dest_dir, os.path.basename(src_path))
+    if not atomic_write_json(dest_path, updated_payload):
+        return False
+    if os.path.abspath(src_path) != os.path.abspath(dest_path) and os.path.exists(src_path):
+        try:
+            os.remove(src_path)
+        except OSError:
+            pass
+    return True
+
+
+def _parse_swing_fill_price(raw_text: str) -> float | None:
+    """Parst einen Fill-Kurs tolerant für Punkt- und Komma-Dezimaltrennzeichen."""
+    cleaned = str(raw_text or "").strip().replace(" ", "").replace("€", "").replace("$", "")
+    if not cleaned:
+        return None
+
+    if "," in cleaned and "." in cleaned:
+        if cleaned.rfind(",") > cleaned.rfind("."):
+            cleaned = cleaned.replace(".", "").replace(",", ".")
+        else:
+            cleaned = cleaned.replace(",", "")
+    elif "," in cleaned:
+        if cleaned.count(",") != 1:
+            return None
+        cleaned = cleaned.replace(",", ".")
+
+    if cleaned.count(".") > 1:
+        return None
+    try:
+        val = float(cleaned)
+    except ValueError:
+        return None
+
+    if val <= 0.0 or val != val or val == float("inf") or val == float("-inf"):
+        return None
+    return val
+
+
+def _finalize_swing_semi_auto_fill(
+    sig_path: str,
+    sig_data: dict,
+    fill_price: float,
+    chat_id: str,
+) -> bool:
+    """Prüft Tippfehler & Slippage, bucht ins Journal, verschiebt nach 03_executed und sendet Quittung."""
+    sym_u = str(sig_data.get("symbol") or "").strip().upper()
+    ticker_name = str(sig_data.get("name") or sym_u).strip()
+    display_name = f"{sym_u} ({ticker_name})" if ticker_name and ticker_name != sym_u else sym_u
+    account_name = str(sig_data.get("account_name") or sig_data.get("lab_account_id") or "Privat-Swing").strip()
+    sig_dir_str = str(sig_data.get("direction") or "LONG").strip().upper()
+    is_short = sig_dir_str == "SHORT"
+
+    sl_price = float(sig_data.get("sl_price") or 0.0)
+    trigger_price = float(sig_data.get("entry") or fill_price)
+    max_limit_price = float(sig_data.get("max_limit_price") or 0.0)
+    ref_tp = float(sig_data.get("initial_tp_for_crv") or 0.0)
+    if ref_tp <= 0.0:
+        ref_tp = float(sig_data.get("tp_price") or 0.0)
+
+    # 1. Tippfehler-Schutz (Fill muss auf der richtigen Seite des Stop-Loss liegen)
+    if (not is_short and fill_price <= sl_price) or (is_short and fill_price >= sl_price):
+        swing_bot_api_request(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": (
+                    f"🛑 <b>Tippfehler-Schutz: Kurs liegt auf der falschen Seite vom Stop-Loss</b>\n\n"
+                    f"• Wert: {html.escape(display_name)} ({sig_dir_str})\n"
+                    f"• Eingegebener Fill-Kurs: <b>{fill_price}</b>\n"
+                    f"• Stop-Loss: <b>{format_price(sl_price, sym_u)}</b>\n\n"
+                    f"👉 Bitte sende den korrigierten Fill-Kurs erneut — das Setup bleibt offen."
+                ),
+                "parse_mode": "HTML",
+            },
+        )
+        return False
+
+    # 2. Slippage- & DEFENSIVE_EMERGENCY-Weiche
+    real_risk = abs(fill_price - sl_price)
+    real_reward = (ref_tp - fill_price) if not is_short else (fill_price - ref_tp)
+    real_crv = (real_reward / real_risk) if (ref_tp > 0.0 and real_risk > 0.0) else None
+
+    limit_violated = False
+    if max_limit_price > 0.0:
+        limit_violated = (fill_price > max_limit_price) if not is_short else (fill_price < max_limit_price)
+    crv_violated = (real_crv is not None and real_crv < 1.25)
+    slippage_triggered = bool(crv_violated or limit_violated)
+
+    orig_exit_mode = str(sig_data.get("exit_mode") or "PROP_DEFENSIVE").strip()
+    if slippage_triggered:
+        final_exit_mode = "DEFENSIVE_EMERGENCY"
+        crv_str = f"{real_crv:.2f}" if real_crv is not None else "n/a"
+        notes = (
+            f"SLIPPAGE-SCHUTZ AKTIV: Reales CRV {crv_str} (< 1.25) / Grenzkurs verletzt. "
+            f"Exit-Modus automatisch von {orig_exit_mode} auf DEFENSIVE_EMERGENCY umgeschaltet."
+        )
+    else:
+        final_exit_mode = orig_exit_mode
+        notes = (
+            f"Swing Semi-Auto Fill quittiert "
+            f"(Trigger: {format_price(trigger_price, sym_u)}, Fill: {format_price(fill_price, sym_u)})."
+        )
+
+    # 3. Atomare Journal-Buchung
+    booked_ok, trade_id, booked_row = _book_swing_semi_auto_trade_to_journal(
+        sig_data=sig_data,
+        fill_price=fill_price,
+        final_exit_mode=final_exit_mode,
+        notes=notes,
+    )
+    if not booked_ok:
+        swing_bot_api_request(
+            "sendMessage",
+            {
+                "chat_id": chat_id,
+                "text": (
+                    f"❌ <b>Journal-Buchung fehlgeschlagen ({html.escape(display_name)})</b>\n"
+                    f"Das Setup bleibt in der Warteschlange. Bitte erneut versuchen."
+                ),
+                "parse_mode": "HTML",
+            },
+        )
+        return False
+
+    # 4. Signal atomar nach 03_executed verschieben
+    sig_data["status"] = "EXECUTED"
+    sig_data["fill_price"] = fill_price
+    sig_data["final_exit_mode"] = final_exit_mode
+    sig_data["trade_id"] = trade_id
+    sig_data["real_crv"] = round(real_crv, 4) if real_crv is not None else None
+    sig_data["executed_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    _move_swing_signal_atomic(sig_path, EXECUTED_SIGNALS_DIR, sig_data)
+
+    # Etwaigen 1-Tap-Button auf der Prompt-Nachricht entfernen
+    exact_msg_id = sig_data.get("exact_btn_message_id")
+    if exact_msg_id is not None:
+        swing_bot_api_request(
+            "editMessageReplyMarkup",
+            {
+                "chat_id": chat_id,
+                "message_id": exact_msg_id,
+                "reply_markup": {"inline_keyboard": []},
+            },
+        )
+
+    booked_tp = float(booked_row.get("tp_price") or 0.0)
+    tp_display = "Kein TP (Offener Trend-Runner)" if booked_tp <= 0.0 else format_price(booked_tp, sym_u)
+    crv_line = f"<b>Reales CRV:</b> {real_crv:.2f}\n" if real_crv is not None else ""
+    slippage_banner = ""
+    if slippage_triggered:
+        slippage_banner = (
+            f"\n⚠️ <b>SLIPPAGE-SCHUTZ AKTIV:</b> Reales CRV unter 1.25 oder Grenzkurs verletzt — "
+            f"Exit-Modus automatisch auf <b>DEFENSIVE_EMERGENCY</b> umgeschaltet!\n"
+        )
+
+    receipt_text = (
+        f"✅ <b>SWING TRADE EINGEBUCHT — {html.escape(display_name)}</b>\n"
+        f"{slippage_banner}\n"
+        f"<b>Trade-ID:</b> <code>{html.escape(trade_id)}</code>\n"
+        f"<b>Konto:</b> {html.escape(account_name)}\n"
+        f"<b>Richtung:</b> {html.escape(sig_dir_str)}\n"
+        f"<b>Fill-Kurs:</b> {format_price(fill_price, sym_u)} (Trigger: {format_price(trigger_price, sym_u)})\n"
+        f"<b>Stückzahl:</b> {float(booked_row.get('position_size') or 0.0):.2f}\n"
+        f"<b>Investiert:</b> {float(booked_row.get('invest_eur') or 0.0):.2f} €\n"
+        f"🛑 <b>Stop-Loss:</b> {format_price(sl_price, sym_u)}\n"
+        f"🎯 <b>Take-Profit:</b> {tp_display}\n"
+        f"{crv_line}"
+        f"<b>Reales Risiko:</b> {float(booked_row.get('planned_risk_eur') or 0.0):.2f} € | "
+        f"<b>Gebühren:</b> {float(booked_row.get('est_fees_eur') or 0.0):.2f} €\n"
+        f"<b>Exit-Modus:</b> <code>{html.escape(final_exit_mode)}</code>"
+    )
+    swing_bot_api_request(
+        "sendMessage",
+        {
+            "chat_id": chat_id,
+            "text": receipt_text,
+            "parse_mode": "HTML",
+        },
+    )
+    log(
+        f"✅ Swing Semi-Auto Trade gebucht: {sym_u} ({account_name}) | "
+        f"Fill={fill_price} | Mode={final_exit_mode} | ID={trade_id}"
+    )
+    return True
+
+
+def sweep_expired_swing_approvals() -> int:
+    """Verschiebt abgelaufene SWING_SEMI_AUTO-Signale (45 Min. TTL) atomar nach 04_rejected."""
+    now_ts = time.time()
+    swept = 0
+    for sig_path, sig_data in _iter_swing_approval_files():
+        try:
+            expires_at = float(sig_data.get("expires_at") or 0.0)
+        except (TypeError, ValueError):
+            expires_at = 0.0
+        if expires_at <= 0.0 or now_ts <= expires_at:
+            continue
+
+        sig_data["status"] = "EXPIRED"
+        sig_data["rejection_reason"] = "EXPIRED_TTL"
+        sig_data["expired_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        if not _move_swing_signal_atomic(sig_path, REJECTED_SIGNALS_DIR, sig_data):
+            continue
+        swept += 1
+
+        cid = str(sig_data.get("chat_id") or "").strip()
+        sym_u = str(sig_data.get("symbol") or "").strip().upper()
+        ticker_name = str(sig_data.get("name") or sym_u).strip()
+        display_name = f"{sym_u} ({ticker_name})" if ticker_name and ticker_name != sym_u else sym_u
+        account_name = str(sig_data.get("account_name") or "").strip()
+
+        if SWING_SEMI_AUTO_BOT_TOKEN and cid:
+            msg_id = sig_data.get("telegram_message_id")
+            if msg_id is not None:
+                swing_bot_api_request(
+                    "editMessageText",
+                    {
+                        "chat_id": cid,
+                        "message_id": msg_id,
+                        "text": (
+                            f"⏳ <b>ABGELAUFEN (45 Min. Swing-TTL)</b>\n\n"
+                            f"<b>Wert:</b> {html.escape(display_name)}\n"
+                            f"<b>Konto:</b> {html.escape(account_name)}"
+                        ),
+                        "parse_mode": "HTML",
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                )
+            exact_msg_id = sig_data.get("exact_btn_message_id")
+            if exact_msg_id is not None:
+                swing_bot_api_request(
+                    "editMessageReplyMarkup",
+                    {
+                        "chat_id": cid,
+                        "message_id": exact_msg_id,
+                        "reply_markup": {"inline_keyboard": []},
+                    },
+                )
+        log(f"⏳ Swing Semi-Auto Signal abgelaufen (45 Min. TTL): {sym_u} ({account_name})")
+    return swept
+
+
+def poll_swing_semi_auto_bot(poll_timeout: int = 2) -> int:
+    """Pollt den isolierten Swing Semi-Auto Bot für /start, Buttons und 2-Stufen-Fill-Quittungen."""
+    global _SWING_BOT_POLL_OFFSET, _SWING_BOT_BOOTSTRAPPED
+    if not (SWING_SEMI_AUTO_BOT_TOKEN or "").strip():
+        return 0
+
+    if not _SWING_BOT_BOOTSTRAPPED:
+        st_boot, boot_json = swing_bot_api_request(
+            "getUpdates",
+            {
+                "offset": -1,
+                "timeout": 0,
+                "allowed_updates": ["message", "callback_query"],
+            },
+            timeout=(3.05, 6.0),
+        )
+        if st_boot == 200 and boot_json.get("ok"):
+            boot_updates = boot_json.get("result") or []
+            if isinstance(boot_updates, list) and boot_updates:
+                try:
+                    _SWING_BOT_POLL_OFFSET = int(boot_updates[-1]["update_id"]) + 1
+                except (KeyError, TypeError, ValueError):
+                    pass
+            _SWING_BOT_BOOTSTRAPPED = True
+        else:
+            return 0
+
+    req_payload = {
+        "timeout": max(0, int(poll_timeout)),
+        "allowed_updates": ["message", "callback_query"],
+    }
+    if _SWING_BOT_POLL_OFFSET is not None:
+        req_payload["offset"] = int(_SWING_BOT_POLL_OFFSET)
+
+    st_code, resp_json = swing_bot_api_request(
+        "getUpdates",
+        req_payload,
+        timeout=(3.05, max(6.0, float(poll_timeout) + 5.0)),
+    )
+    if st_code != 200 or not resp_json.get("ok"):
+        return 0
+
+    updates = resp_json.get("result") or []
+    if not isinstance(updates, list) or not updates:
+        return 0
+
+    processed = 0
+    for upd in updates:
+        if not isinstance(upd, dict):
+            continue
+        if "update_id" in upd:
+            try:
+                _SWING_BOT_POLL_OFFSET = int(upd["update_id"]) + 1
+            except (TypeError, ValueError):
+                pass
+
+        # A) Inline-Button-Callbacks (swing_rej:, swing_fill:, swing_exact:)
+        cb = upd.get("callback_query")
+        if isinstance(cb, dict):
+            cb_id = str(cb.get("id") or "").strip()
+            cb_data = str(cb.get("data") or "").strip()
+            cb_msg = cb.get("message") or {}
+            cb_chat_id = str(
+                (cb_msg.get("chat") or {}).get("id")
+                or (cb.get("from") or {}).get("id")
+                or ""
+            ).strip()
+            cb_msg_id = cb_msg.get("message_id")
+
+            if not any(cb_data.startswith(p) for p in ("swing_rej:", "swing_fill:", "swing_exact:")):
+                if cb_id:
+                    swing_bot_api_request("answerCallbackQuery", {"callback_query_id": cb_id})
+                continue
+
+            action_prefix, approval_id = cb_data.split(":", 1)
+            sig_path, sig_data = _find_swing_signal_by_approval_id(approval_id)
+            if not sig_path or not sig_data:
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {
+                            "callback_query_id": cb_id,
+                            "text": "Signal nicht mehr aktiv oder bereits verarbeitet.",
+                        },
+                    )
+                continue
+
+            # Strikte Mandanten-Isolation
+            expected_cid = str(sig_data.get("chat_id") or "").strip()
+            if not expected_cid or cb_chat_id != expected_cid:
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {
+                            "callback_query_id": cb_id,
+                            "text": "⛔ Zugriff verweigert (Mandanten-Isolation).",
+                            "show_alert": True,
+                        },
+                    )
+                continue
+
+            is_killed, _ = check_kill_switch_active()
+            if is_killed:
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {
+                            "callback_query_id": cb_id,
+                            "text": "🛑 NOTAUS (KILL_SWITCH) aktiv. Aktion blockiert.",
+                            "show_alert": True,
+                        },
+                    )
+                continue
+
+            sym_u = str(sig_data.get("symbol") or "").strip().upper()
+            ticker_name = str(sig_data.get("name") or sym_u).strip()
+            display_name = f"{sym_u} ({ticker_name})" if ticker_name and ticker_name != sym_u else sym_u
+            account_name = str(sig_data.get("account_name") or "").strip()
+
+            if action_prefix == "swing_rej":
+                sig_data["status"] = "REJECTED"
+                sig_data["rejection_reason"] = "USER_REJECTED_SWING_SEMI_AUTO"
+                sig_data["rejected_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                _move_swing_signal_atomic(sig_path, REJECTED_SIGNALS_DIR, sig_data)
+
+                card_msg_id = sig_data.get("telegram_message_id") or cb_msg_id
+                if card_msg_id is not None:
+                    swing_bot_api_request(
+                        "editMessageText",
+                        {
+                            "chat_id": cb_chat_id,
+                            "message_id": card_msg_id,
+                            "text": (
+                                f"❌ <b>VERWORFEN</b>\n\n"
+                                f"<b>Wert:</b> {html.escape(display_name)}\n"
+                                f"<b>Konto:</b> {html.escape(account_name)}"
+                            ),
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {"callback_query_id": cb_id, "text": "❌ Setup verworfen."},
+                    )
+                processed += 1
+                continue
+
+            # TTL-Check für swing_fill und swing_exact
+            expires_at = float(sig_data.get("expires_at") or 0.0)
+            if expires_at > 0.0 and time.time() > expires_at:
+                sig_data["status"] = "EXPIRED"
+                sig_data["rejection_reason"] = "EXPIRED_TTL"
+                sig_data["expired_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                _move_swing_signal_atomic(sig_path, REJECTED_SIGNALS_DIR, sig_data)
+                card_msg_id = sig_data.get("telegram_message_id") or cb_msg_id
+                if card_msg_id is not None:
+                    swing_bot_api_request(
+                        "editMessageText",
+                        {
+                            "chat_id": cb_chat_id,
+                            "message_id": card_msg_id,
+                            "text": (
+                                f"⏳ <b>ABGELAUFEN (45 Min. Swing-TTL)</b>\n\n"
+                                f"<b>Wert:</b> {html.escape(display_name)}\n"
+                                f"<b>Konto:</b> {html.escape(account_name)}"
+                            ),
+                            "parse_mode": "HTML",
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {
+                            "callback_query_id": cb_id,
+                            "text": "⏳ Setup abgelaufen (45 Min. Swing-TTL).",
+                            "show_alert": True,
+                        },
+                    )
+                processed += 1
+                continue
+
+            if action_prefix == "swing_fill":
+                # Andere offene AWAITING_FILL_PRICE-Signale derselben chat_id zurücksetzen
+                for other_path, other_data in _iter_swing_approval_files():
+                    if (
+                        str(other_data.get("approval_id") or "").strip() != approval_id
+                        and str(other_data.get("chat_id") or "").strip() == cb_chat_id
+                        and other_data.get("status") == "AWAITING_FILL_PRICE"
+                    ):
+                        other_data["status"] = "AWAITING_APPROVAL"
+                        atomic_write_json(other_path, other_data)
+
+                sig_data["status"] = "AWAITING_FILL_PRICE"
+                sig_data["fill_requested_at"] = time.time()
+                atomic_write_json(sig_path, sig_data)
+
+                card_msg_id = sig_data.get("telegram_message_id") or cb_msg_id
+                if card_msg_id is not None:
+                    swing_bot_api_request(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": cb_chat_id,
+                            "message_id": card_msg_id,
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+
+                entry_val = float(sig_data.get("entry") or 0.0)
+                entry_fmt = format_price(entry_val, sym_u)
+                sl_fmt = format_price(float(sig_data.get("sl_price") or 0.0), sym_u)
+
+                st_btn, resp_btn = swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": cb_chat_id,
+                        "text": (
+                            f"✍️ <b>FILL-KURS QUITTUNG: {html.escape(display_name)}</b>\n"
+                            f"• Konto: {html.escape(account_name)} | Stückzahl: {float(sig_data.get('qty') or 0.0):.2f}\n"
+                            f"• Trigger: {entry_fmt} | Stop-Loss: {sl_fmt}"
+                        ),
+                        "parse_mode": "HTML",
+                        "reply_markup": {
+                            "inline_keyboard": [
+                                [
+                                    {
+                                        "text": f"🎯 Exakt zum Trigger ({entry_fmt}) einbuchen",
+                                        "callback_data": f"swing_exact:{approval_id}",
+                                    }
+                                ]
+                            ]
+                        },
+                    },
+                )
+                if st_btn == 200 and resp_btn.get("ok"):
+                    btn_mid = (resp_btn.get("result") or {}).get("message_id")
+                    if btn_mid is not None:
+                        sig_data["exact_btn_message_id"] = btn_mid
+
+                st_fr, resp_fr = swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": cb_chat_id,
+                        "text": (
+                            f"💬 Bitte realen Broker-Fill-Kurs für {sym_u} eingeben "
+                            f"(z. B. {entry_fmt} — Punkt oder Komma):"
+                        ),
+                        "reply_markup": {"force_reply": True},
+                    },
+                )
+                if st_fr == 200 and resp_fr.get("ok"):
+                    fr_mid = (resp_fr.get("result") or {}).get("message_id")
+                    if fr_mid is not None:
+                        sig_data["force_reply_message_id"] = fr_mid
+
+                atomic_write_json(sig_path, sig_data)
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {"callback_query_id": cb_id, "text": "Bitte Fill-Kurs eingeben oder 1-Tap nutzen."},
+                    )
+                processed += 1
+                continue
+
+            if action_prefix == "swing_exact":
+                trigger_val = float(sig_data.get("entry") or 0.0)
+                if cb_msg_id is not None:
+                    swing_bot_api_request(
+                        "editMessageReplyMarkup",
+                        {
+                            "chat_id": cb_chat_id,
+                            "message_id": cb_msg_id,
+                            "reply_markup": {"inline_keyboard": []},
+                        },
+                    )
+                _finalize_swing_semi_auto_fill(sig_path, sig_data, trigger_val, cb_chat_id)
+                if cb_id:
+                    swing_bot_api_request(
+                        "answerCallbackQuery",
+                        {"callback_query_id": cb_id, "text": "Fill-Kurs verarbeitet."},
+                    )
+                processed += 1
+                continue
+
+        # B) Textnachrichten (/start oder Fill-Kurs-Eingabe)
+        msg = upd.get("message")
+        if isinstance(msg, dict):
+            msg_chat_id = str((msg.get("chat") or {}).get("id") or "").strip()
+            msg_text = str(msg.get("text") or "").strip()
+            if not msg_chat_id or not msg_text:
+                continue
+
+            if msg_text == "/start" or msg_text.startswith("/start ") or msg_text.startswith("/start@"):
+                swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": msg_chat_id,
+                        "text": "🟢 INVARIX Swing Order-Terminal verbunden. Deine freigabepflichtigen Swing-Setups erscheinen automatisch hier.",
+                    },
+                )
+                processed += 1
+                continue
+
+            # Offene AWAITING_FILL_PRICE-Signale strikt für diese chat_id suchen
+            open_fill_sigs = [
+                (p, d)
+                for p, d in _iter_swing_approval_files()
+                if str(d.get("chat_id") or "").strip() == msg_chat_id
+                and d.get("status") == "AWAITING_FILL_PRICE"
+            ]
+            if not open_fill_sigs:
+                continue
+
+            chosen_pair = None
+            reply_msg_id = (msg.get("reply_to_message") or {}).get("message_id")
+            if reply_msg_id is not None:
+                for p, d in open_fill_sigs:
+                    if reply_msg_id in (d.get("force_reply_message_id"), d.get("exact_btn_message_id")):
+                        chosen_pair = (p, d)
+                        break
+            if chosen_pair is None and len(open_fill_sigs) == 1:
+                chosen_pair = open_fill_sigs[0]
+            if chosen_pair is None:
+                continue
+
+            sig_path, sig_data = chosen_pair
+            is_killed, _ = check_kill_switch_active()
+            if is_killed:
+                swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": msg_chat_id,
+                        "text": "🛑 NOTAUS (KILL_SWITCH) aktiv. Fill-Quittung blockiert.",
+                    },
+                )
+                processed += 1
+                continue
+
+            expires_at = float(sig_data.get("expires_at") or 0.0)
+            if expires_at > 0.0 and time.time() > expires_at:
+                sig_data["status"] = "EXPIRED"
+                sig_data["rejection_reason"] = "EXPIRED_TTL"
+                sig_data["expired_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                _move_swing_signal_atomic(sig_path, REJECTED_SIGNALS_DIR, sig_data)
+                swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": msg_chat_id,
+                        "text": "⏳ Setup abgelaufen (45 Min. Swing-TTL).",
+                    },
+                )
+                processed += 1
+                continue
+
+            parsed_fill = _parse_swing_fill_price(msg_text)
+            if parsed_fill is None:
+                swing_bot_api_request(
+                    "sendMessage",
+                    {
+                        "chat_id": msg_chat_id,
+                        "text": (
+                            "⚠️ Ungültige Kurseingabe. Bitte gib eine positive Zahl ein "
+                            "(z. B. 187,45 oder 187.45). Das Setup bleibt aktiv."
+                        ),
+                    },
+                )
+                processed += 1
+                continue
+
+            _finalize_swing_semi_auto_fill(sig_path, sig_data, parsed_fill, msg_chat_id)
+            processed += 1
+
+    return processed
 
 
 # Ticker aus der zentralen Datei laden
@@ -2212,6 +3331,9 @@ def run_watchlist_entry_screener():
             if crv < 1.25:
                 continue
 
+            atr_val = float(atr.iloc[-1]) if (len(atr) > 0 and pd.notna(atr.iloc[-1])) else 0.0
+            est_atr_days = round(max(1.0, min(30.0, abs(tp - c_p) / atr_val)), 1) if atr_val > 0 else 10.0
+
             setup_name = f"Setup {setup_type} {'Trend-Pullback' if setup_type == 'B' else 'Reversal'}"
             sig_dir_str = "SHORT" if is_short else "LONG"
 
@@ -2443,6 +3565,51 @@ def run_watchlist_entry_screener():
                         if atomic_write_json(final_path, signal_payload):
                             any_delivered = True
                             log(f"✅ Signal für {sym_u} (Konto: {acc.get('name')}) atomar in Spooler-Queue abgelegt.")
+                    elif (
+                        account_type == "private"
+                        and str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO"
+                        and not is_crypto
+                        and bool(SWING_SEMI_AUTO_BOT_TOKEN)
+                    ):
+                        acc_key_val = matched_acc_keys.get(id(acc), "") or str(acc.get("id") or "swing")
+                        _, acc_exit_mode = resolve_account_exit_mode(acc, account_type, setup_type, sym_u)
+                        if acc_exit_mode == "TARGET_LOCKED":
+                            swing_eff_tp = round_to_tick(c_p + ((2.5 if setup_type == "B" else 2.0) * risk * dir_m), sym_u)
+                            swing_max_slip = round_to_tick((swing_eff_tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "FTMO_SWING" and setup_type == "B":
+                            swing_eff_tp = 0.0
+                            swing_max_slip = round_to_tick((tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "PROP_DEFENSIVE" and setup_type == "B":
+                            swing_eff_tp = round_to_tick(c_p + (2.5 * risk * dir_m), sym_u)
+                            swing_max_slip = round_to_tick((swing_eff_tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "HOME_RUN_TREND":
+                            swing_eff_tp = 0.0
+                            swing_max_slip = round_to_tick((tp + 1.25 * sl) / 2.25, sym_u)
+                        else:
+                            swing_eff_tp = tp
+                            swing_max_slip = round_to_tick((swing_eff_tp + 1.25 * sl) / 2.25, sym_u)
+
+                        if dispatch_swing_semi_auto_stage1(
+                            uname=uname,
+                            cid=cid,
+                            acc=acc,
+                            acc_key=acc_key_val,
+                            sym_u=sym_u,
+                            ticker_name=ticker_name,
+                            sig_dir_str=sig_dir_str,
+                            setup_type=setup_type,
+                            score=score,
+                            tf=tf,
+                            c_p=c_p,
+                            sl=sl,
+                            eff_tp=swing_eff_tp,
+                            raw_tp_for_crv=tp,
+                            max_slip_price=swing_max_slip,
+                            atr_days=est_atr_days,
+                            alert_state=alert_state,
+                            alert_state_file=global_state_file,
+                        ):
+                            any_delivered = True
 
                 # SCHRITT B (SÄULE 9): Selektiver Telegram-Versand (Unterdrückung des SEMI_AUTO-Doppel-Pings)
                 non_semi_accounts = [
@@ -2450,8 +3617,11 @@ def run_watchlist_entry_screener():
                     for acc, a_type in matched_accounts
                     if not (
                         str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO"
-                        and a_type in ("apex", "eod_futures", "ftmo")
                         and not is_crypto
+                        and (
+                            a_type in ("apex", "eod_futures", "ftmo")
+                            or (a_type == "private" and bool(SWING_SEMI_AUTO_BOT_TOKEN))
+                        )
                     )
                 ]
 
@@ -2676,13 +3846,30 @@ def main():
                                     prune_alert_state(user_state_file)
                         last_prune_time = time.time()
 
+                    # Abgelaufene Swing Semi-Auto Freigaben (45 Min. TTL) bereinigen
+                    sweep_expired_swing_approvals()
+
                     # Autonomer Watchlist-Screener aufrufen
                     run_watchlist_entry_screener()
 
             except Exception as loop_err:
                 log(f"❌ Unbehandelte Ausnahme im Hauptloop abgefangen (Daemon läuft weiter): {loop_err}")
 
-            time.sleep(POLLING_INTERVAL)
+            if SWING_SEMI_AUTO_BOT_TOKEN:
+                sleep_deadline = time.monotonic() + POLLING_INTERVAL
+                while time.monotonic() < sleep_deadline:
+                    t_iter_start = time.monotonic()
+                    try:
+                        poll_swing_semi_auto_bot(poll_timeout=2)
+                    except Exception as poll_err:
+                        log(f"⚠️ Fehler im Swing-Bot Polling: {poll_err}")
+                    elapsed = time.monotonic() - t_iter_start
+                    if elapsed < 2.0:
+                        rem = sleep_deadline - time.monotonic()
+                        if rem > 0:
+                            time.sleep(min(2.0 - elapsed, rem))
+            else:
+                time.sleep(POLLING_INTERVAL)
 
     except KeyboardInterrupt:
         log("\n🛑 Trade-Copilot sauber beendet (Strg+C).")
@@ -3902,6 +5089,238 @@ def run_tests():
     else:
         err_suffix_26 = f" | Fehler: {t26_error}" if t26_error is not None else ""
         log(f"[FAIL] Execution-First Spooling & SEMI_AUTO Doppel-Ping-Unterdrueckung (S1:{t26_s1_ok}, S2:{t26_s2_ok}){err_suffix_26}")
+        all_passed = False
+
+    # 27. TEST: SWING SEMI-AUTO 2-STUFEN-WORKFLOW (STAGE-1, TIPPFEHLER-SCHUTZ & SLIPPAGE DEFENSIVE_EMERGENCY)
+    t27_s1_ok = False
+    t27_s2_ok = False
+    t27_s3_ok = False
+    t27_error = None
+
+    old_users_27 = globals().get("USERS_DIR")
+    old_awaiting_27 = globals().get("AWAITING_APPROVAL_DIR")
+    old_executed_27 = globals().get("EXECUTED_SIGNALS_DIR")
+    old_rejected_27 = globals().get("REJECTED_SIGNALS_DIR")
+    old_token_27 = globals().get("SWING_SEMI_AUTO_BOT_TOKEN")
+    old_boot_27 = globals().get("_SWING_BOT_BOOTSTRAPPED")
+    old_offset_27 = globals().get("_SWING_BOT_POLL_OFFSET")
+    old_price_27 = globals().get("get_current_price")
+    old_req_post_27 = requests.post
+
+    t27_root = tempfile.mkdtemp(prefix="test27_")
+    t27_users = os.path.join(t27_root, "users")
+    t27_user_dir = os.path.join(t27_users, "swing_tester")
+    t27_awaiting = os.path.join(t27_root, "signals", "05_awaiting_approval")
+    t27_executed = os.path.join(t27_root, "signals", "03_executed")
+    t27_rejected = os.path.join(t27_root, "signals", "04_rejected")
+    t27_state_file = os.path.join(t27_root, "state", "alert_state.json")
+
+    try:
+        os.makedirs(t27_user_dir, exist_ok=True)
+        os.makedirs(t27_awaiting, exist_ok=True)
+        os.makedirs(t27_executed, exist_ok=True)
+        os.makedirs(t27_rejected, exist_ok=True)
+        os.makedirs(os.path.dirname(t27_state_file), exist_ok=True)
+
+        globals()["USERS_DIR"] = t27_users
+        globals()["AWAITING_APPROVAL_DIR"] = t27_awaiting
+        globals()["EXECUTED_SIGNALS_DIR"] = t27_executed
+        globals()["REJECTED_SIGNALS_DIR"] = t27_rejected
+        globals()["SWING_SEMI_AUTO_BOT_TOKEN"] = "TEST_SWING_BOT_TOKEN_27"
+        globals()["_SWING_BOT_BOOTSTRAPPED"] = True
+        globals()["_SWING_BOT_POLL_OFFSET"] = None
+        globals()["get_current_price"] = lambda sym, ttl=15: 1.0
+
+        t27_sent_calls = []
+        t27_update_queue = []
+
+        class _MockResp27:
+            def __init__(self, status_code: int, body: dict):
+                self.status_code = status_code
+                self._body = body
+                self.text = json.dumps(body)
+
+            def json(self):
+                return self._body
+
+        def _mock_post_27(url, json=None, timeout=None, **kwargs):
+            method = str(url).rstrip("/").split("/")[-1]
+            payload = json or {}
+            t27_sent_calls.append({"method": method, "payload": payload})
+            if method == "getUpdates":
+                batch = t27_update_queue.pop(0) if t27_update_queue else []
+                return _MockResp27(200, {"ok": True, "result": batch})
+            if method == "sendMessage":
+                return _MockResp27(200, {"ok": True, "result": {"message_id": 700 + len(t27_sent_calls)}})
+            return _MockResp27(200, {"ok": True, "result": True})
+
+        requests.post = _mock_post_27
+
+        # Schritt 1: Stage-1-Parken mit 45-Min.-TTL & Stückzahlberechnung
+        t27_acc = {
+            "id": "priv_swing_1",
+            "name": "Privat Swing Depot",
+            "account_type": "private",
+            "execution_mode": "SEMI_AUTO",
+            "exit_profile": "prop_guard",
+            "broker_profile": "Interactive Brokers / Flatex",
+            "account_size": 10000.0,
+            "risk_pct": 1.0,
+        }
+        t27_now_before = time.time()
+        t27_state = {}
+        t27_dispatched = dispatch_swing_semi_auto_stage1(
+            uname="swing_tester",
+            cid="555123456",
+            acc=t27_acc,
+            acc_key="priv_swing_1",
+            sym_u="AAPL",
+            ticker_name="Apple Inc.",
+            sig_dir_str="LONG",
+            setup_type="B",
+            score=85,
+            tf="4h",
+            c_p=100.0,
+            sl=90.0,
+            eff_tp=120.0,
+            raw_tp_for_crv=120.0,
+            max_slip_price=103.33,
+            atr_days=8.0,
+            alert_state=t27_state,
+            alert_state_file=t27_state_file,
+        )
+
+        t27_await_files = [f for f in os.listdir(t27_awaiting) if f.endswith(".json")]
+        t27_sig_data = safe_load_json(os.path.join(t27_awaiting, t27_await_files[0]), default={}) if len(t27_await_files) == 1 else {}
+        t27_ttl_diff = float(t27_sig_data.get("expires_at") or 0.0) - t27_now_before
+        t27_approval_id = str(t27_sig_data.get("approval_id") or "")
+
+        t27_s1_ok = (
+            t27_dispatched is True
+            and len(t27_await_files) == 1
+            and t27_sig_data.get("flow_type") == "SWING_SEMI_AUTO"
+            and t27_sig_data.get("status") == "AWAITING_APPROVAL"
+            and 2650.0 <= t27_ttl_diff <= 2750.0
+            and abs(float(t27_sig_data.get("qty") or 0.0) - 9.8) < 1e-6
+            and bool(t27_sig_data.get("telegram_message_id"))
+        )
+
+        # Schritt 2: Klick auf "Ausgeführt" + Tippfehler-Schutz (Kurs unter SL = 85,50)
+        t27_update_queue.append([
+            {
+                "update_id": 1001,
+                "callback_query": {
+                    "id": "cb_fill_27",
+                    "data": f"swing_fill:{t27_approval_id}",
+                    "from": {"id": 555123456},
+                    "message": {
+                        "message_id": t27_sig_data.get("telegram_message_id"),
+                        "chat": {"id": 555123456},
+                    },
+                },
+            }
+        ])
+        poll_swing_semi_auto_bot(poll_timeout=0)
+
+        t27_after_cb = safe_load_json(os.path.join(t27_awaiting, t27_await_files[0]), default={}) if len(t27_await_files) == 1 else {}
+
+        t27_update_queue.append([
+            {
+                "update_id": 1002,
+                "message": {
+                    "message_id": 2002,
+                    "chat": {"id": 555123456},
+                    "text": "85,50",
+                },
+            }
+        ])
+        poll_swing_semi_auto_bot(poll_timeout=0)
+
+        t27_journal_path = os.path.join(t27_user_dir, "trade_journal.csv")
+        t27_typo_warned = any(
+            c["method"] == "sendMessage" and "Tippfehler-Schutz" in str(c["payload"].get("text", ""))
+            for c in t27_sent_calls
+        )
+        t27_still_awaiting = len([f for f in os.listdir(t27_awaiting) if f.endswith(".json")]) == 1
+        t27_s2_ok = (
+            t27_after_cb.get("status") == "AWAITING_FILL_PRICE"
+            and t27_typo_warned
+            and t27_still_awaiting
+            and not os.path.exists(t27_journal_path)
+        )
+
+        # Schritt 3: Slippage-Fill (108,00 -> reales CRV = 12/18 = 0.67 < 1.25) -> DEFENSIVE_EMERGENCY & 36 Spalten
+        t27_update_queue.append([
+            {
+                "update_id": 1003,
+                "message": {
+                    "message_id": 2003,
+                    "chat": {"id": 555123456},
+                    "text": "108,00",
+                },
+            }
+        ])
+        poll_swing_semi_auto_bot(poll_timeout=0)
+
+        t27_await_after = [f for f in os.listdir(t27_awaiting) if f.endswith(".json")]
+        t27_exec_after = [f for f in os.listdir(t27_executed) if f.endswith(".json")]
+        t27_exec_data = safe_load_json(os.path.join(t27_executed, t27_exec_after[0]), default={}) if len(t27_exec_after) == 1 else {}
+
+        t27_journal_ok = False
+        if os.path.exists(t27_journal_path):
+            df27 = pd.read_csv(t27_journal_path)
+            if len(df27) == 1 and list(df27.columns) == SWING_JOURNAL_COLUMNS and len(df27.columns) == 36:
+                r27 = df27.iloc[0]
+                t27_journal_ok = (
+                    abs(float(r27["entry_price"]) - 108.0) < 1e-6
+                    and abs(float(r27["position_size"]) - 9.8) < 1e-6
+                    and abs(float(r27["planned_risk_eur"]) - 176.4) < 1e-2
+                    and str(r27["exit_mode"]) == "DEFENSIVE_EMERGENCY"
+                    and str(r27["status"]) == "OPEN"
+                    and str(r27["strategy_version"]) == "v1.0.0"
+                    and str(r27["execution_type"]) == "SWING_SEMI_AUTO"
+                )
+
+        t27_receipt_ok = any(
+            c["method"] == "sendMessage"
+            and "SWING TRADE EINGEBUCHT" in str(c["payload"].get("text", ""))
+            and "DEFENSIVE_EMERGENCY" in str(c["payload"].get("text", ""))
+            for c in t27_sent_calls
+        )
+        t27_s3_ok = (
+            len(t27_await_after) == 0
+            and len(t27_exec_after) == 1
+            and t27_exec_data.get("status") == "EXECUTED"
+            and t27_exec_data.get("final_exit_mode") == "DEFENSIVE_EMERGENCY"
+            and t27_journal_ok
+            and t27_receipt_ok
+        )
+
+    except Exception as e:
+        t27_error = e
+    finally:
+        if old_users_27 is not None:
+            globals()["USERS_DIR"] = old_users_27
+        if old_awaiting_27 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_27
+        if old_executed_27 is not None:
+            globals()["EXECUTED_SIGNALS_DIR"] = old_executed_27
+        if old_rejected_27 is not None:
+            globals()["REJECTED_SIGNALS_DIR"] = old_rejected_27
+        globals()["SWING_SEMI_AUTO_BOT_TOKEN"] = old_token_27
+        globals()["_SWING_BOT_BOOTSTRAPPED"] = old_boot_27
+        globals()["_SWING_BOT_POLL_OFFSET"] = old_offset_27
+        if old_price_27 is not None:
+            globals()["get_current_price"] = old_price_27
+        requests.post = old_req_post_27
+        import shutil
+        shutil.rmtree(t27_root, ignore_errors=True)
+
+    if t27_error is None and t27_s1_ok and t27_s2_ok and t27_s3_ok:
+        log("[PASS] Swing Semi-Auto 2-Stufen-Workflow (Stage-1, Tippfehler-Schutz & Slippage DEFENSIVE_EMERGENCY)")
+    else:
+        err_suffix_27 = f" | Fehler: {t27_error}" if t27_error is not None else ""
+        log(f"[FAIL] Swing Semi-Auto 2-Stufen-Workflow (S1:{t27_s1_ok}, S2:{t27_s2_ok}, S3:{t27_s3_ok}){err_suffix_27}")
         all_passed = False
 
     log("================================================================================")
