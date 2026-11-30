@@ -1949,6 +1949,17 @@ def format_price(price: float, symbol: str) -> str:
     return f"{val:.{decimals}f}"
 
 
+def check_forex_min_sl(symbol: str, entry_price: float, sl_price: float) -> tuple[bool, float, float]:
+    """Prüft für Forex-Währungspaare (=X) das deterministische 5,0-Pip-Mindest-SL-Limit."""
+    norm_sym = normalize_symbol(symbol)
+    risk_distance = abs(float(entry_price) - float(sl_price))
+    if "=X" not in norm_sym:
+        return True, risk_distance, 0.0
+    min_required = 0.050 if "JPY" in norm_sym else 0.00050
+    is_ok = round(risk_distance, 6) >= round(min_required, 6)
+    return is_ok, risk_distance, min_required
+
+
 _PRICE_CACHE: dict[str, tuple[float, float]] = {}
 _IN_MEMORY_LOCKS: set[str] = set()
 
@@ -3315,6 +3326,13 @@ def run_watchlist_entry_screener():
             risk = abs(c_p - sl)
             
             if risk == 0:
+                continue
+
+            # Forex 5,0-Pip-Mindest-SL-Vorfilter
+            fx_min_ok, fx_risk_dist, fx_min_req = check_forex_min_sl(sym_u, c_p, sl)
+            if not fx_min_ok:
+                fx_decimals = dna.get("decimals", 5)
+                log(f"🛑 [FOREX-MIN-SL] {sym_u}: Stop-Breite {fx_risk_dist:.{fx_decimals}f} unterschreitet 5,0-Pip-Minimum ({fx_min_req:.{fx_decimals}f}) -> Signal übersprungen.")
                 continue
 
             # Harter Stop-Deckel (max_sl_points aus ASSET_DNA)
@@ -5321,6 +5339,198 @@ def run_tests():
     else:
         err_suffix_27 = f" | Fehler: {t27_error}" if t27_error is not None else ""
         log(f"[FAIL] Swing Semi-Auto 2-Stufen-Workflow (S1:{t27_s1_ok}, S2:{t27_s2_ok}, S3:{t27_s3_ok}){err_suffix_27}")
+        all_passed = False
+
+    # 28. TEST: FOREX 5,0-PIP-MINDEST-SL-VORFILTER (EURUSD, USDJPY & SCANNER-BLOCKADE)
+    t28_unit_ok = False
+    t28_run1_ok = False
+    t28_run2_ok = False
+    t28_error = None
+
+    old_users_28 = globals().get("USERS_DIR")
+    old_pending_28 = PENDING_SIGNALS_DIR
+    old_processing_28 = PROCESSING_SIGNALS_DIR
+    old_awaiting_28 = globals().get("AWAITING_APPROVAL_DIR")
+    old_state_28 = globals().get("ALERT_STATE_FILE")
+    old_inbox_28 = globals().get("SIGNAL_INBOX_FILE")
+    old_ny_28 = globals().get("get_ny_now")
+    old_ber_28 = globals().get("get_berlin_now")
+    old_send_tg_28 = globals().get("send_telegram_message")
+    old_yf_download_28 = yf.download
+    old_mem_locks_28 = set(_IN_MEMORY_LOCKS)
+
+    t28_root = tempfile.mkdtemp(prefix="test28_")
+    t28_users = os.path.join(t28_root, "users")
+    t28_user_dir = os.path.join(t28_users, "fx_tester")
+    t28_pending = os.path.join(t28_root, "signals", "01_pending")
+    t28_processing = os.path.join(t28_root, "signals", "02_processing")
+    t28_awaiting = os.path.join(t28_root, "signals", "05_awaiting_approval")
+    t28_state_dir = os.path.join(t28_root, "state")
+    t28_state_file = os.path.join(t28_state_dir, "alert_state.json")
+    t28_inbox_file = os.path.join(t28_state_dir, "signal_inbox.json")
+
+    try:
+        # a) Direkte Grenzprüfungen über check_forex_min_sl
+        c28_1_ok, _, c28_1_req = check_forex_min_sl("EURUSD=X", 1.09012, 1.09000)
+        c28_2_ok, _, c28_2_req = check_forex_min_sl("EURUSD", 1.09049, 1.09000)
+        c28_3_ok, _, c28_3_req = check_forex_min_sl("EURUSD=X", 1.09050, 1.09000)
+        c28_4_ok, _, c28_4_req = check_forex_min_sl("USDJPY=X", 155.049, 155.000)
+        c28_5_ok, _, c28_5_req = check_forex_min_sl("USDJPY=X", 155.050, 155.000)
+        c28_6_ok, _, c28_6_req = check_forex_min_sl("6E=F", 1.09020, 1.09000)
+
+        t28_unit_ok = (
+            c28_1_ok is False and c28_1_req == 0.00050
+            and c28_2_ok is False and c28_2_req == 0.00050
+            and c28_3_ok is True and c28_3_req == 0.00050
+            and c28_4_ok is False and c28_4_req == 0.050
+            and c28_5_ok is True and c28_5_req == 0.050
+            and c28_6_ok is True and c28_6_req == 0.0
+        )
+
+        # b) End-to-End-Scanner-Prüfung mit isoliertem Temp-Verzeichnis
+        os.makedirs(t28_user_dir, exist_ok=True)
+        os.makedirs(t28_pending, exist_ok=True)
+        os.makedirs(t28_processing, exist_ok=True)
+        os.makedirs(t28_awaiting, exist_ok=True)
+        os.makedirs(t28_state_dir, exist_ok=True)
+
+        globals()["USERS_DIR"] = t28_users
+        PENDING_SIGNALS_DIR = t28_pending
+        PROCESSING_SIGNALS_DIR = t28_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t28_awaiting
+        globals()["ALERT_STATE_FILE"] = t28_state_file
+        globals()["SIGNAL_INBOX_FILE"] = t28_inbox_file
+
+        try:
+            t28_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t28_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t28_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t28_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        t28_dt_ny = datetime.datetime(2026, 11, 10, 8, 2, 0, tzinfo=t28_tz_ny)
+        t28_dt_ber = datetime.datetime(2026, 11, 10, 14, 2, 0, tzinfo=t28_tz_ber)
+        globals()["get_ny_now"] = lambda: t28_dt_ny
+        globals()["get_berlin_now"] = lambda: t28_dt_ber
+
+        def _build_eurusd_df_28(last_close: float) -> pd.DataFrame:
+            idx_28 = pd.date_range(
+                end=datetime.datetime(2026, 11, 10, 12, 0, tzinfo=datetime.timezone.utc),
+                periods=220,
+                freq="1h",
+            )
+            step = (1.10000 - last_close) / 10.0
+            closes_28 = (
+                [1.06000] * 150
+                + [1.10000] * 60
+                + [round(1.10000 - step * (k + 1), 5) for k in range(9)]
+                + [last_close]
+            )
+            highs_28 = [round(c + 0.00010, 5) for c in closes_28]
+            lows_28 = [round(c - 0.00010, 5) for c in closes_28]
+            lows_28[-1] = 1.09000
+            return pd.DataFrame(
+                {
+                    "Open": closes_28,
+                    "High": highs_28,
+                    "Low": lows_28,
+                    "Close": closes_28,
+                    "Volume": [1000] * 220,
+                },
+                index=idx_28,
+            )
+
+        t28_active_df = [_build_eurusd_df_28(1.09012)]
+
+        def _mock_yf_download_28(tickers, *args, **kwargs):
+            syms = [tickers] if isinstance(tickers, str) else list(tickers)
+            if len(syms) == 1 and str(syms[0]).strip().upper() == "EURUSD=X":
+                return t28_active_df[0].copy()
+            return pd.DataFrame()
+
+        yf.download = _mock_yf_download_28
+
+        t28_tg_calls = []
+
+        def _mock_send_tg_28(message: str, chat_id_target=None) -> bool:
+            t28_tg_calls.append({"chat_id": chat_id_target, "message": message})
+            return True
+
+        globals()["send_telegram_message"] = _mock_send_tg_28
+
+        atomic_write_json(
+            os.path.join(t28_user_dir, "user_profile.json"),
+            {"telegram_chat_id": "888000222"},
+        )
+        atomic_write_json(
+            os.path.join(t28_user_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "ftmo_live": {
+                        "id": "ftmo_live",
+                        "name": "FTMO 80k EUR Live",
+                        "account_type": "ftmo",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "FTMO_80K",
+                        "tickers": ["EURUSD=X"],
+                        "direction": "both",
+                        "min_score": 70,
+                        "allowed_setups": ["A", "B"],
+                    }
+                }
+            },
+        )
+
+        # Lauf 1: 1,2-Pip-Stop (1.09012 vs. 1.09000) -> 0 Pending-Dateien, 0 Telegram-Nachrichten
+        _IN_MEMORY_LOCKS.clear()
+        run_watchlist_entry_screener()
+        r1_pending = [f for f in os.listdir(t28_pending) if f.endswith(".json") and not f.startswith(".")]
+        t28_run1_ok = (len(r1_pending) == 0 and len(t28_tg_calls) == 0)
+
+        # Lauf 2: 5,0-Pip-Stop (1.09050 vs. 1.09000) -> regulär 1 Signaldatei in 01_pending/
+        _IN_MEMORY_LOCKS.clear()
+        if os.path.exists(t28_state_file):
+            os.remove(t28_state_file)
+        if os.path.exists(t28_inbox_file):
+            os.remove(t28_inbox_file)
+        t28_tg_calls.clear()
+        t28_active_df[0] = _build_eurusd_df_28(1.09050)
+
+        run_watchlist_entry_screener()
+        r2_pending = [f for f in os.listdir(t28_pending) if f.endswith(".json") and not f.startswith(".")]
+        t28_run2_ok = (len(r2_pending) == 1)
+
+    except Exception as e:
+        t28_error = e
+    finally:
+        if old_users_28 is not None:
+            globals()["USERS_DIR"] = old_users_28
+        PENDING_SIGNALS_DIR = old_pending_28
+        PROCESSING_SIGNALS_DIR = old_processing_28
+        if old_awaiting_28 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_28
+        if old_state_28 is not None:
+            globals()["ALERT_STATE_FILE"] = old_state_28
+        if old_inbox_28 is not None:
+            globals()["SIGNAL_INBOX_FILE"] = old_inbox_28
+        if old_ny_28 is not None:
+            globals()["get_ny_now"] = old_ny_28
+        if old_ber_28 is not None:
+            globals()["get_berlin_now"] = old_ber_28
+        if old_send_tg_28 is not None:
+            globals()["send_telegram_message"] = old_send_tg_28
+        yf.download = old_yf_download_28
+        _IN_MEMORY_LOCKS.clear()
+        _IN_MEMORY_LOCKS.update(old_mem_locks_28)
+        import shutil
+        shutil.rmtree(t28_root, ignore_errors=True)
+
+    if t28_error is None and t28_unit_ok and t28_run1_ok and t28_run2_ok:
+        log("[PASS] Forex 5,0-Pip-Mindest-SL-Vorfilter (EURUSD, USDJPY & Scanner-Blockade)")
+    else:
+        err_suffix_28 = f" | Fehler: {t28_error}" if t28_error is not None else ""
+        log(f"[FAIL] Forex 5,0-Pip-Mindest-SL-Vorfilter (Unit:{t28_unit_ok}, R1:{t28_run1_ok}, R2:{t28_run2_ok}){err_suffix_28}")
         all_passed = False
 
     log("================================================================================")
