@@ -1725,6 +1725,32 @@ def normalize_symbol(symbol: str) -> str:
     return SYMBOL_ALIAS_MAP.get(sym_u, sym_u)
 
 
+DARWINEX_SYMBOL_MAP = {
+    "GC": "XAUUSD", "GC=F": "XAUUSD", "MGC": "XAUUSD", "MGC=F": "XAUUSD", "XAUUSD": "XAUUSD", "GOLD": "XAUUSD",
+    "CL": "XTIUSD", "CL=F": "XTIUSD", "MCL": "XTIUSD", "MCL=F": "XTIUSD", "XTIUSD": "XTIUSD", "USOUSD": "XTIUSD", "WTI": "XTIUSD", "USOIL": "XTIUSD",
+    "NQ": "NDX", "NQ=F": "NDX", "MNQ": "NDX", "MNQ=F": "NDX", "NDX": "NDX", "US100": "NDX", "NAS100": "NDX", "USTEC": "NDX",
+}
+
+
+def normalize_darwinex_symbol(symbol: str) -> str:
+    """Übersetzt eingehende Ticker in den einheitlichen Darwinex-Basisnamen."""
+    sym_u = "".join(str(symbol or "").upper().split())
+    if not sym_u:
+        return ""
+    if sym_u in DARWINEX_SYMBOL_MAP:
+        return DARWINEX_SYMBOL_MAP[sym_u]
+    cleaned = sym_u
+    suffixes = ("=X", "=F", ".PRO", ".RAW", ".P", "+")
+    changed = True
+    while changed:
+        changed = False
+        for suffix in suffixes:
+            if cleaned.endswith(suffix):
+                cleaned = cleaned[:-len(suffix)]
+                changed = True
+    return DARWINEX_SYMBOL_MAP.get(cleaned, cleaned)
+
+
 def resolve_asset_dna(symbol: str) -> dict:
     norm_sym = normalize_symbol(symbol)
     if norm_sym in ASSET_DNA:
@@ -1757,6 +1783,9 @@ def resolve_account_type(acc_key: str, acc: dict) -> str:
     raw_name = acc.get("name", "").lower()
     raw_key = acc_key.lower()
 
+    if raw_type.strip() == "darwinex" or any("darwinex" in x for x in [raw_type, raw_prof, raw_name, raw_key]):
+        return "darwinex"
+
     eod_terms = ("eod_futures", "eod futures", "eod-futures", "mffu", "tradeify")
     if any(term in x for x in [raw_type, raw_prof, raw_name, raw_key] for term in eod_terms):
         return "eod_futures"
@@ -1772,10 +1801,21 @@ def resolve_account_exit_mode(acc: dict, account_type: str, setup_type: str, sym
         fallback = "apex_lock"
     elif account_type == "ftmo":
         fallback = "ftmo_swing"
+    elif account_type == "darwinex":
+        fallback = "apex_lock" if normalize_darwinex_symbol(symbol) == "NDX" else "ftmo_swing"
     else:
         fallback = "prop_guard"
         
-    exit_prof = str(acc.get("exit_profile", fallback)).lower()
+    if account_type == "darwinex":
+        valid_profiles = {
+            "apex_lock", "apex_commodity", "ftmo_swing",
+            "prop_guard", "defensive_swing", "apex_commodity_scale", "commodity_scale",
+            "private_alpha",
+        }
+        raw_exit_prof = str(acc.get("exit_profile") or "").strip().lower()
+        exit_prof = raw_exit_prof if raw_exit_prof in valid_profiles else fallback
+    else:
+        exit_prof = str(acc.get("exit_profile", fallback)).lower()
     
     if account_type == "apex" and symbol:
         clean_sym = normalize_symbol(str(symbol).strip().upper())
@@ -1800,7 +1840,7 @@ def resolve_account_exit_mode(acc: dict, account_type: str, setup_type: str, sym
     return exit_prof, exit_mode
 
 
-def audit_account_for_signal(acc_key: str, acc: dict, sym: str, is_short: bool, score: int, setup_type: str, now_dt, dna: dict, stammkader_set: set = None) -> tuple[bool, str]:
+def audit_account_for_signal(acc_key: str, acc: dict, sym: str, is_short: bool, score: int, setup_type: str, now_dt, dna: dict, stammkader_set: set = None, entry_price: float = None, sl_price: float = None) -> tuple[bool, str]:
     """5-Schranken Audit inkl. Whitelist (Säule 2 & 6)."""
     account_type = resolve_account_type(acc_key, acc)
     
@@ -1815,7 +1855,17 @@ def audit_account_for_signal(acc_key: str, acc: dict, sym: str, is_short: bool, 
     is_crypto_check = is_crypto_symbol(sym_u_check)
     is_future_check = sym_u_check in CME_FUTURE_SYMBOLS or "=F" in norm_sym_check
     is_forex_check = "=X" in norm_sym_check or "DX-Y" in norm_sym_check
-    if acc_tickers and len(acc_tickers) > 0:
+    dwx_sym = ""
+    if account_type == "darwinex":
+        darwinex_allowed_edges = {"USDJPY", "GBPUSD", "EURUSD", "XAUUSD", "XTIUSD", "NDX"}
+        dwx_sym = normalize_darwinex_symbol(sym_u)
+        if dwx_sym not in darwinex_allowed_edges:
+            return False, ""
+        if acc_tickers and len(acc_tickers) > 0:
+            dwx_acc_tickers = {normalize_darwinex_symbol(t) for t in acc_tickers if str(t).strip()}
+            if dwx_acc_tickers and dwx_sym not in dwx_acc_tickers:
+                return False, ""
+    elif acc_tickers and len(acc_tickers) > 0:
         raw_tickers = {str(t).strip().upper() for t in acc_tickers if t}
         norm_tickers = {normalize_symbol(t) for t in raw_tickers}
         if not (sym_u in raw_tickers or norm_sym in norm_tickers or norm_sym in raw_tickers or sym_u in norm_tickers):
@@ -1835,8 +1885,39 @@ def audit_account_for_signal(acc_key: str, acc: dict, sym: str, is_short: bool, 
             if not is_forex_check and sym_u_check not in ftmo_forex_kader and norm_sym_check not in ftmo_forex_kader:
                 return False, ""
 
-    # 1.5 Harte Asset-Schranken (Gelten hierarchisch für alle Privatkonten)
-    if account_type == "private":
+    # 1.5 Harte Asset-Schranken (Darwinex Edge-Regeln & Privatkonto-Hierarchie)
+    if account_type == "darwinex":
+        darwinex_edge_rules = {
+            "EURUSD": {"allowed_setups": {"A"}, "min_score": 70, "min_sl": 0.00050, "max_sl": None},
+            "GBPUSD": {"allowed_setups": {"A", "B"}, "min_score": 70, "min_sl": 0.00050, "max_sl": None},
+            "USDJPY": {"allowed_setups": {"A", "B"}, "min_score": 60, "min_sl": 0.050, "max_sl": None},
+            "XAUUSD": {"allowed_setups": {"B"}, "min_score": 65, "min_sl": None, "max_sl": 25.0},
+            "XTIUSD": {"allowed_setups": {"A", "B"}, "min_score": 70, "min_sl": None, "max_sl": 2.50},
+            "NDX": {"allowed_setups": {"A", "B"}, "min_score": 60, "min_sl": None, "max_sl": 62.5},
+        }
+        edge_rule = darwinex_edge_rules.get(dwx_sym)
+        if not edge_rule:
+            return False, ""
+        setup_norm = str(setup_type or "").strip().upper().replace("SETUP_", "")
+        if setup_norm not in edge_rule["allowed_setups"]:
+            return False, ""
+        if score < edge_rule["min_score"]:
+            return False, ""
+        if entry_price is not None and sl_price is not None:
+            try:
+                ep_f = float(entry_price)
+                sl_f = float(sl_price)
+            except (TypeError, ValueError):
+                ep_f, sl_f = 0.0, 0.0
+            if ep_f > 0.0 and sl_f > 0.0:
+                risk_dist = abs(ep_f - sl_f)
+                min_sl = edge_rule["min_sl"]
+                max_sl = edge_rule["max_sl"]
+                if min_sl is not None and round(risk_dist, 6) < round(min_sl, 6):
+                    return False, ""
+                if max_sl is not None and round(risk_dist, 6) > round(max_sl, 6):
+                    return False, ""
+    elif account_type == "private":
         b_prof = str(acc.get("broker_profile", "")).lower()
         a_name = str(acc.get("name", "")).lower()
         e_prof = str(acc.get("exit_profile", "")).lower()
@@ -1900,9 +1981,13 @@ def audit_account_for_signal(acc_key: str, acc: dict, sym: str, is_short: bool, 
 
 def should_spool_signal(acc: dict, account_type: str, is_crypto: bool) -> bool:
     """Spooler-Queue Brandmauer (Säule 7)."""
-    emode = str(acc.get("execution_mode", "")).strip().upper()
+    raw_emode = acc.get("execution_mode")
+    if account_type == "darwinex" and (raw_emode is None or str(raw_emode).strip() == ""):
+        emode = "LIVE_AUTO"
+    else:
+        emode = str(raw_emode or "").strip().upper()
     return (emode in ["LIVE_AUTO", "SEMI_AUTO"] and 
-            account_type in ["apex", "eod_futures", "ftmo"] and 
+            account_type in ["apex", "eod_futures", "ftmo", "darwinex"] and 
             not is_crypto)
 
 
@@ -1918,10 +2003,14 @@ def get_telegram_header_and_badges(matched_accounts: list, is_crypto: bool, is_s
         
     account_badges = []
     for acc, a_type in matched_accounts:
-        emode = str(acc.get("execution_mode", "CO_PILOT")).strip().upper()
-        if emode == "LIVE_AUTO" and a_type in ["apex", "eod_futures", "ftmo"]:
+        raw_emode = acc.get("execution_mode")
+        if a_type == "darwinex" and (raw_emode is None or str(raw_emode).strip() == ""):
+            emode = "LIVE_AUTO"
+        else:
+            emode = str(raw_emode if raw_emode is not None else "CO_PILOT").strip().upper()
+        if emode == "LIVE_AUTO" and a_type in ["apex", "eod_futures", "ftmo", "darwinex"]:
             badge = "🟢 [LIVE-AUTO]"
-        elif emode == "SEMI_AUTO" and a_type in ["apex", "eod_futures", "ftmo"]:
+        elif emode == "SEMI_AUTO" and a_type in ["apex", "eod_futures", "ftmo", "darwinex"]:
             badge = "🟡 [SEMI-AUTO]"
         elif emode == "EXPERIMENT":
             badge = "🧪 [EXPERIMENT]"
@@ -2002,13 +2091,14 @@ def get_snapshot_live_price(user_dir: str, symbol: str, is_long: bool, max_age_s
     if not user_dir or not symbol:
         return 0.0
 
-    snapshot_path = os.path.join(user_dir, "fleet_snapshot.json")
-    if not os.path.exists(snapshot_path):
-        return 0.0
-
-    snapshot = safe_load_json(snapshot_path, default={})
-    if not isinstance(snapshot, dict) or not snapshot:
-        return 0.0
+    primary_snap_path = os.path.join(user_dir, "fleet_snapshot.json")
+    abs_user_dir = os.path.normpath(os.path.abspath(user_dir))
+    user_folder_low = os.path.basename(abs_user_dir).lower()
+    is_darwinex_folder = (user_folder_low == "admin_darwinex") or ("darwinex" in user_folder_low)
+    admin_fallback_path = os.path.join(os.path.dirname(abs_user_dir), "admin", "fleet_snapshot.json")
+    snapshot_paths = [primary_snap_path]
+    if not is_darwinex_folder and os.path.abspath(admin_fallback_path) != os.path.abspath(primary_snap_path):
+        snapshot_paths.append(admin_fallback_path)
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
 
@@ -2054,17 +2144,30 @@ def get_snapshot_live_price(user_dir: str, symbol: str, is_long: bool, max_age_s
             return False
         return True
 
-    if not _is_ts_valid(snapshot.get("timestamp")):
-        return 0.0
-
-    live_prices = snapshot.get("live_prices")
-    if not isinstance(live_prices, dict) or not live_prices:
-        return 0.0
+    def _to_pos_float(val) -> float:
+        if val is None or isinstance(val, bool):
+            return 0.0
+        try:
+            f_val = float(val)
+        except (TypeError, ValueError):
+            return 0.0
+        if f_val != f_val or f_val == float("inf") or f_val == float("-inf"):
+            return 0.0
+        return f_val if f_val > 0.0 else 0.0
 
     sym_u = str(symbol).strip().upper()
     norm_sym = normalize_symbol(sym_u)
+    dwx_sym = normalize_darwinex_symbol(sym_u)
     candidates = {sym_u, norm_sym}
-    for base in (sym_u, norm_sym):
+    if dwx_sym:
+        candidates.add(dwx_sym)
+        if dwx_sym in DARWINEX_TO_YAHOO_MAP:
+            candidates.add(DARWINEX_TO_YAHOO_MAP[dwx_sym])
+        for dwx_k, dwx_v in DARWINEX_SYMBOL_MAP.items():
+            if dwx_v == dwx_sym:
+                candidates.add(dwx_k)
+
+    for base in list(candidates):
         if base.endswith("=X") or base.endswith("=F"):
             candidates.add(base[:-2])
 
@@ -2080,52 +2183,63 @@ def get_snapshot_live_price(user_dir: str, symbol: str, is_long: bool, max_age_s
         if cand.endswith("=X") or cand.endswith("=F"):
             candidates.add(cand[:-2])
 
-    normalized_prices = {
-        str(k).strip().upper(): v
-        for k, v in live_prices.items()
-        if k is not None and str(k).strip()
-    }
+    field_order = ("bid", "last", "price", "ask") if is_long else ("ask", "last", "price", "bid")
 
-    matched_entry = None
-    if sym_u in normalized_prices:
-        matched_entry = normalized_prices[sym_u]
-    elif norm_sym in normalized_prices:
-        matched_entry = normalized_prices[norm_sym]
-    else:
-        for k_u, val in normalized_prices.items():
-            if k_u in candidates:
-                matched_entry = val
-                break
+    for snapshot_path in snapshot_paths:
+        if not os.path.exists(snapshot_path):
+            continue
 
-    if matched_entry is None:
-        return 0.0
+        snapshot = safe_load_json(snapshot_path, default={})
+        if not isinstance(snapshot, dict) or not snapshot:
+            continue
 
-    def _to_pos_float(val) -> float:
-        if val is None or isinstance(val, bool):
-            return 0.0
-        try:
-            f_val = float(val)
-        except (TypeError, ValueError):
-            return 0.0
-        if f_val != f_val or f_val == float("inf") or f_val == float("-inf"):
-            return 0.0
-        return f_val if f_val > 0.0 else 0.0
+        if not _is_ts_valid(snapshot.get("timestamp")):
+            continue
 
-    if isinstance(matched_entry, dict):
-        sym_ts = matched_entry.get("timestamp")
-        if sym_ts is None:
-            sym_ts = matched_entry.get("ts")
-        if sym_ts is not None and not _is_ts_valid(sym_ts):
-            return 0.0
+        live_prices = snapshot.get("live_prices")
+        if not isinstance(live_prices, dict) or not live_prices:
+            continue
 
-        field_order = ("bid", "last", "price", "ask") if is_long else ("ask", "last", "price", "bid")
-        for field in field_order:
-            extracted = _to_pos_float(matched_entry.get(field))
-            if extracted > 0.0:
-                return extracted
-        return 0.0
+        normalized_prices = {
+            str(k).strip().upper(): v
+            for k, v in live_prices.items()
+            if k is not None and str(k).strip()
+        }
 
-    return _to_pos_float(matched_entry)
+        matched_entry = None
+        if sym_u in normalized_prices:
+            matched_entry = normalized_prices[sym_u]
+        elif dwx_sym and dwx_sym in normalized_prices:
+            matched_entry = normalized_prices[dwx_sym]
+        elif norm_sym in normalized_prices:
+            matched_entry = normalized_prices[norm_sym]
+        else:
+            for k_u, val in normalized_prices.items():
+                if k_u in candidates or (dwx_sym and normalize_darwinex_symbol(k_u) == dwx_sym):
+                    matched_entry = val
+                    break
+
+        if matched_entry is None:
+            continue
+
+        if isinstance(matched_entry, dict):
+            sym_ts = matched_entry.get("timestamp")
+            if sym_ts is None:
+                sym_ts = matched_entry.get("ts")
+            if sym_ts is not None and not _is_ts_valid(sym_ts):
+                continue
+
+            for field in field_order:
+                extracted = _to_pos_float(matched_entry.get(field))
+                if extracted > 0.0:
+                    return extracted
+            continue
+
+        extracted = _to_pos_float(matched_entry)
+        if extracted > 0.0:
+            return extracted
+
+    return 0.0
 
 
 def get_trade_execution_price(user_dir: str, symbol: str, is_long: bool) -> float:
@@ -2211,6 +2325,7 @@ def check_open_trades(user_dir: str):
     alert_state = safe_load_json(alert_state_file, default={})
 
     alerts = []
+    state_changed_in_check = False
     pending_closures: dict[str, dict] = {}
     now_dt = get_berlin_now()
     now_time = now_dt.time()
@@ -2259,6 +2374,22 @@ def check_open_trades(user_dir: str):
         pos_raw = trade.get("position_size", trade.get("shares_contracts", 1.0))
         position_size = float(pos_raw) if (pd.notna(pos_raw) and float(pos_raw) > 0) else 1.0
 
+        is_runner_tranche = bool(
+            t_id
+            and (
+                "_SO" in t_id
+                or ("id" in df_journal.columns and any(str(r_id).strip().startswith(f"{t_id}_SO") for r_id in df_journal["id"]))
+            )
+        )
+        if abs(position_size - round(position_size)) < 1e-9:
+            pos_qty_str = str(int(round(position_size)))
+        else:
+            pos_qty_str = f"{position_size:.2f}".rstrip("0").rstrip(".") or "0"
+        if is_runner_tranche:
+            pos_scope = f"Runner (Restposition nach Scale-Out, {pos_qty_str})"
+        else:
+            pos_scope = f"Gesamtposition (100 %, {pos_qty_str})"
+
         pr_raw = trade.get("planned_risk_eur", 0.0)
         planned_risk_eur = float(pr_raw) if pd.notna(pr_raw) else 0.0
 
@@ -2282,23 +2413,61 @@ def check_open_trades(user_dir: str):
         norm_sym = normalize_symbol(sym_upper)
         
         # 1. Account deterministisch auflösen VOR Auswertung der Flags
+        username = os.path.basename(os.path.normpath(user_dir))
+        username_low = username.lower()
+        acc_name_low = acc_name_raw.lower()
+        is_darwinex_tenant = (username_low == "admin_darwinex") or ("darwinex" in username_low)
+
         matched_acc = None
         matched_acc_id = ""
-        for a_id, a_dict in config.get("lab_accounts", {}).items():
+        lab_accounts_cfg = config.get("lab_accounts", {})
+        for a_id, a_dict in lab_accounts_cfg.items():
             if isinstance(a_dict, dict) and a_dict.get("name") == acc_name_raw:
                 matched_acc = a_dict
                 matched_acc_id = a_id
                 break
+        if matched_acc is None:
+            for a_id, a_dict in lab_accounts_cfg.items():
+                if not isinstance(a_dict, dict):
+                    continue
+                cand_keys = {
+                    str(a_id).strip().lower(),
+                    str(a_dict.get("id") or "").strip().lower(),
+                    str(a_dict.get("name") or "").strip().lower(),
+                    str(a_dict.get("broker_account_id") or "").strip().lower(),
+                    str(a_dict.get("broker_account") or "").strip().lower(),
+                }
+                cand_keys.discard("")
+                if acc_name_low and acc_name_low in cand_keys:
+                    matched_acc = a_dict
+                    matched_acc_id = a_id
+                    break
+        if matched_acc is None and ("darwinex" in acc_name_low or is_darwinex_tenant):
+            dwx_candidates = [
+                (a_id, a_dict)
+                for a_id, a_dict in lab_accounts_cfg.items()
+                if isinstance(a_dict, dict) and resolve_account_type(a_id, a_dict) == "darwinex"
+            ]
+            if len(dwx_candidates) == 1:
+                matched_acc_id, matched_acc = dwx_candidates[0]
+        if matched_acc is not None and matched_acc.get("exit_profile"):
+            exit_profile = matched_acc.get("exit_profile", exit_profile)
                 
         eod_kw = ("eod_futures", "eod futures", "eod-futures", "mffu", "tradeify")
-        acc_name_low = acc_name_raw.lower()
-        acc_type = resolve_account_type(matched_acc_id, matched_acc) if matched_acc else (
-            "eod_futures" if any(k in acc_name_low for k in eod_kw) else (
-                "apex" if "apex" in acc_name_low else (
-                    "ftmo" if "ftmo" in acc_name_low else "private"
+        if matched_acc:
+            acc_type = resolve_account_type(matched_acc_id, matched_acc)
+            if acc_type != "darwinex" and ("darwinex" in acc_name_low or is_darwinex_tenant):
+                acc_type = "darwinex"
+        else:
+            acc_type = (
+                "darwinex" if ("darwinex" in acc_name_low or is_darwinex_tenant) else (
+                    "eod_futures" if any(k in acc_name_low for k in eod_kw) else (
+                        "apex" if "apex" in acc_name_low else (
+                            "ftmo" if "ftmo" in acc_name_low else "private"
+                        )
+                    )
                 )
             )
-        )
 
         # Säule 9: Defensive Journal-Absicherung (striktes Dictionary-Fallback)
         raw_exit = trade.get("exit_mode")
@@ -2307,15 +2476,26 @@ def check_open_trades(user_dir: str):
         if exit_mode == "TRAILING_STOP" or not exit_mode:
             _, exit_mode = resolve_account_exit_mode(matched_acc or {}, acc_type, str(trade.get("setup_type", "")), sym)
 
+        if matched_acc:
+            raw_exec_mode = matched_acc.get("execution_mode")
+            if acc_type == "darwinex" and (raw_exec_mode is None or str(raw_exec_mode).strip() == ""):
+                acc_exec_mode = "LIVE_AUTO"
+            else:
+                acc_exec_mode = str(raw_exec_mode or "").strip().upper()
+        elif acc_type == "darwinex":
+            acc_exec_mode = "LIVE_AUTO"
+        else:
+            acc_exec_mode = ""
+
         is_live_auto_prop = bool(
-            matched_acc
-            and str(matched_acc.get("execution_mode", "")).strip().upper() in ["LIVE_AUTO", "SEMI_AUTO"]
-            and acc_type in ["apex", "eod_futures", "ftmo"]
+            acc_exec_mode in ["LIVE_AUTO", "SEMI_AUTO"]
+            and acc_type in ["apex", "eod_futures", "ftmo", "darwinex"]
         )
         
-        is_eod_futures_acc = (acc_type == "eod_futures") or any(k in acc_name_low for k in eod_kw)
-        is_apex_acc = (not is_eod_futures_acc) and ((acc_type == "apex") or ("apex" in acc_name_low) or (exit_profile in ["apex_lock", "apex_commodity_scale"]))
-        is_ftmo_acc = (acc_type == "ftmo") or ("ftmo" in acc_name_low)
+        is_darwinex_acc = (acc_type == "darwinex")
+        is_eod_futures_acc = (not is_darwinex_acc) and ((acc_type == "eod_futures") or any(k in acc_name_low for k in eod_kw))
+        is_apex_acc = (not is_darwinex_acc) and (not is_eod_futures_acc) and ((acc_type == "apex") or ("apex" in acc_name_low) or (exit_profile in ["apex_lock", "apex_commodity_scale"]))
+        is_ftmo_acc = (not is_darwinex_acc) and ((acc_type == "ftmo") or ("ftmo" in acc_name_low))
 
         is_cme_future = (
             ("=F" in norm_sym)
@@ -2376,12 +2556,26 @@ def check_open_trades(user_dir: str):
                 trigger_auto_close = True
                 reason_str = "Weekend_Close (FTMO)"
 
+        # 4. Darwinex (NDX täglicher EOD-Flatten 16:00 ET / Early Close 12:45 ET; alle 6 Märkte Freitags-Wochenendschluss 21:30-21:55 MEZ)
+        if is_darwinex_acc:
+            dwx_sym_open = normalize_darwinex_symbol(sym_upper)
+            if dwx_sym_open == "NDX" and is_ny_weekday:
+                if is_early_close and datetime.time(12, 45) <= ny_time <= datetime.time(12, 55):
+                    trigger_auto_close = True
+                    reason_str = "EOD_Close (Darwinex-NDX Early)"
+                elif not is_early_close and datetime.time(16, 0) <= ny_time <= datetime.time(16, 55):
+                    trigger_auto_close = True
+                    reason_str = "EOD_Close (Darwinex-NDX 16:00 ET)"
+            if not trigger_auto_close and berlin_dt.weekday() == 4:
+                if datetime.time(21, 30) <= b_time <= datetime.time(21, 55):
+                    trigger_auto_close = True
+                    reason_str = "Weekend_Close (Darwinex)"
+
         # --- ZWEISTUFIGER IDEMPOTENZ- & SPOOLER-RIEGEL FÜR FLATTEN_POSITION ---
         if trigger_auto_close:
-            if matched_acc and str(matched_acc.get("execution_mode", "")).strip().upper() in ["LIVE_AUTO", "SEMI_AUTO"]:
-                if acc_type in ["apex", "eod_futures", "ftmo"]:
+            if is_live_auto_prop:
+                if acc_type in ["apex", "eod_futures", "ftmo", "darwinex"]:
                     # Pfad A: LIVE_AUTO / SEMI_AUTO (Physisches Spooling statt CSV-Phantom-Close)
-                    username = os.path.basename(os.path.normpath(user_dir))
                     
                     # Idempotenz Stufe 1: File-Check (In-Flight-Schutz)
                     spool_skip = False
@@ -2401,7 +2595,7 @@ def check_open_trades(user_dir: str):
 
                     if not spool_skip:
                         curr_price_flat = get_trade_execution_price(user_dir, sym, is_long)
-                        broker_acc = matched_acc.get("broker_account", "AUTO_ROUTED")
+                        broker_acc = (matched_acc.get("broker_account_id") or matched_acc.get("broker_account") or "AUTO_ROUTED") if matched_acc else "AUTO_ROUTED"
                         ts_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
                         
                         flat_payload = {
@@ -2500,11 +2694,13 @@ def check_open_trades(user_dir: str):
                         sl_hit_key,
                         f"🛑 <b>STOP-LOSS GERISSEN: {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name}\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Kurs: {format_price(curr_price, sym)} | SL: {format_price(active_sl, sym)}\n"
                         f"• Aktion: Position im Broker prüfen und im Journal schließen!"
                     ))
                 else:
                     alert_state[sl_hit_key] = True
+                    state_changed_in_check = True
 
         is_setup_b = "B" in str(trade.get("setup_type", "")).upper() or "TREND" in str(trade.get("setup_type", "")).upper()
         is_runner_profile = exit_mode in ["ALPHA_CASHFLOW", "HOME_RUN_TREND", "private_alpha"] or (exit_mode == "FTMO_SWING" and is_setup_b)
@@ -2519,11 +2715,13 @@ def check_open_trades(user_dir: str):
                         tp_hit_key,
                         f"🎯 <b>TAKE-PROFIT ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name}\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Kurs: {format_price(curr_price, sym)} | TP: {format_price(tp_price, sym)}\n"
                         f"• Aktion: Gewinn im Broker realisieren und Trade im Journal schließen!"
                     ))
                 else:
                     alert_state[tp_hit_key] = True
+                    state_changed_in_check = True
 
         if risk_per_share <= 0:
             continue
@@ -2609,125 +2807,119 @@ def check_open_trades(user_dir: str):
         if target_new_sl is not None:
             is_improved_spool = (target_new_sl > active_sl) if is_long else ((active_sl <= 0) or (target_new_sl < active_sl))
             if is_improved_spool:
-                username = os.path.basename(os.path.normpath(user_dir))
-                matched_acc = None
-                matched_acc_id = ""
-                for a_id, a_dict in config.get("lab_accounts", {}).items():
-                    if a_dict.get("name") == acc_name_raw:
-                        matched_acc = a_dict
-                        matched_acc_id = a_id
-                        break
-                
-                if matched_acc and str(matched_acc.get("execution_mode", "")).strip().upper() in ["LIVE_AUTO", "SEMI_AUTO"]:
-                    acc_type = resolve_account_type(matched_acc_id, matched_acc)
-                    if acc_type in ["apex", "eod_futures", "ftmo"] and not is_crypto:
-                        scale_out_executed = False
-                        if current_r >= be_threshold and exit_mode in ["PROP_DEFENSIVE", "DEFENSIVE_EMERGENCY", "FTMO_SWING"]:
-                            import math
-                            is_divisible = False
-                            close_qty = 0.0
-                            runner_qty = 0.0
-                            
-                            if acc_type in ["apex", "eod_futures"]:
-                                if abs(position_size - round(position_size)) < 1e-6 and int(round(position_size)) >= 2:
-                                    is_divisible = True
-                                    close_qty = float(int(round(position_size)) // 2)
-                                    runner_qty = float(int(round(position_size)) - int(close_qty))
-                            elif acc_type == "ftmo":
-                                if round(position_size, 2) >= 0.02:
-                                    is_divisible = True
-                                    so_fract = 0.30 if exit_mode == "FTMO_SWING" else 0.50
-                                    close_qty = math.floor((position_size * so_fract) * 100.0) / 100.0
-                                    if close_qty < 0.01: close_qty = 0.01
-                                    runner_qty = round(position_size - close_qty, 2)
-                                    
-                            if is_divisible:
-                                so_state_key = f"{t_id}_scale_out_spooled"
-                                has_split_journal = any(str(r_id).startswith(f"{t_id}_SO") for r_id in df_journal["id"])
-                                
-                                spool_skip = False
-                                for s_dir in [PENDING_SIGNALS_DIR, PROCESSING_SIGNALS_DIR, AWAITING_APPROVAL_DIR]:
-                                    if os.path.exists(s_dir):
-                                        for f_name in os.listdir(s_dir):
-                                            if t_id in f_name:
-                                                spool_skip = True
-                                                break
-                                    if spool_skip: break
-                                    
-                                if not alert_state.get(so_state_key) and not has_split_journal and not spool_skip:
-                                    scale_out_sl = target_new_sl if target_new_sl else net_be
-                                    so_payload = {
-                                        "action": "SCALE_OUT_AND_PROTECT",
-                                        "trade_id": t_id,
-                                        "symbol": sym,
-                                        "instrument": sym,
-                                        "close_qty": close_qty,
-                                        "runner_qty": runner_qty,
-                                        "exit_price": curr_price,
-                                        "new_sl": scale_out_sl,
-                                        "account_id": matched_acc.get("broker_account", "AUTO_ROUTED"),
-                                        "lab_account_id": matched_acc_id,
-                                        "account_name": acc_name_raw,
-                                        "account_type": acc_type,
-                                        "direction": direction,
-                                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                        "username": username
-                                    }
-                                    so_filename = f"sig_so_{int(time.time())}_{username}_{t_id}.json"
-                                    so_file = os.path.join(PENDING_SIGNALS_DIR, so_filename)
-                                    if atomic_write_json(so_file, so_payload):
-                                        alert_state[so_state_key] = True
-                                        atomic_write_json(alert_state_file, alert_state)
-                                        log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-SCALE-OUT gespoolt: {sym} ({acc_name_raw}) -> Close: {close_qty}, Runner: {runner_qty}, SL: {scale_out_sl}")
-                                        scale_out_executed = True
-                                        
-                        if scale_out_executed:
-                            continue  # Überspringe MODIFY_STOP im aktuellen Lauf
-                        spool_skip = False
-                        for s_dir in [PENDING_SIGNALS_DIR, PROCESSING_SIGNALS_DIR, AWAITING_APPROVAL_DIR]:
-                            if os.path.exists(s_dir):
-                                for f_name in os.listdir(s_dir):
-                                    if t_id in f_name:
-                                        spool_skip = True
-                                        break
-                            if spool_skip:
-                                break
+                if is_live_auto_prop and acc_type in ["apex", "eod_futures", "ftmo", "darwinex"] and not is_crypto:
+                    scale_out_executed = False
+                    if current_r >= be_threshold and exit_mode in ["PROP_DEFENSIVE", "DEFENSIVE_EMERGENCY", "FTMO_SWING"]:
+                        import math
+                        is_divisible = False
+                        close_qty = 0.0
+                        runner_qty = 0.0
                         
-                        if not spool_skip:
-                            broker_acc = matched_acc.get("broker_account", "AUTO_ROUTED")
-                            ts_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-                            sig_payload = {
-                                "action": "MODIFY_STOP",
-                                "symbol": sym,
-                                "instrument": sym,
-                                "stop_price": target_new_sl,
-                                "new_sl": target_new_sl,
-                                "trade_id": t_id,
-                                "account_id": broker_acc,
-                                "lab_account_id": matched_acc_id,
-                                "account_name": acc_name_raw,
-                                "account_type": acc_type,
-                                "direction": direction,
-                                "timestamp": ts_iso,
-                                "username": username
-                            }
-                            sig_filename = f"sig_mod_{int(time.time())}_{username}_{t_id}.json"
-                            sig_file = os.path.join(PENDING_SIGNALS_DIR, sig_filename)
-                            if atomic_write_json(sig_file, sig_payload):
-                                log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-MODIFY_STOP gespoolt: {sym} ({acc_name_raw}) -> Neuer SL: {target_new_sl}")
+                        if acc_type in ["apex", "eod_futures"]:
+                            if abs(position_size - round(position_size)) < 1e-6 and int(round(position_size)) >= 2:
+                                is_divisible = True
+                                close_qty = float(int(round(position_size)) // 2)
+                                runner_qty = float(int(round(position_size)) - int(close_qty))
+                        elif acc_type in ["ftmo", "darwinex"]:
+                            if round(position_size, 2) >= 0.02:
+                                is_divisible = True
+                                so_fract = 0.30 if exit_mode == "FTMO_SWING" else 0.50
+                                close_qty = math.floor((position_size * so_fract) * 100.0) / 100.0
+                                if close_qty < 0.01: close_qty = 0.01
+                                runner_qty = round(position_size - close_qty, 2)
+                                    
+                        if is_divisible:
+                            so_state_key = f"{t_id}_scale_out_spooled"
+                            has_split_journal = any(str(r_id).startswith(f"{t_id}_SO") for r_id in df_journal["id"])
+                            
+                            spool_skip = False
+                            for s_dir in [PENDING_SIGNALS_DIR, PROCESSING_SIGNALS_DIR, AWAITING_APPROVAL_DIR]:
+                                if os.path.exists(s_dir):
+                                    for f_name in os.listdir(s_dir):
+                                        if t_id in f_name:
+                                            spool_skip = True
+                                            break
+                                if spool_skip: break
+                                
+                            if not alert_state.get(so_state_key) and not has_split_journal and not spool_skip:
+                                scale_out_sl = target_new_sl if target_new_sl else net_be
+                                broker_acc_so = (matched_acc.get("broker_account_id") or matched_acc.get("broker_account") or "AUTO_ROUTED") if matched_acc else "AUTO_ROUTED"
+                                so_payload = {
+                                    "action": "SCALE_OUT_AND_PROTECT",
+                                    "trade_id": t_id,
+                                    "symbol": sym,
+                                    "instrument": sym,
+                                    "close_qty": close_qty,
+                                    "runner_qty": runner_qty,
+                                    "exit_price": curr_price,
+                                    "new_sl": scale_out_sl,
+                                    "account_id": broker_acc_so,
+                                    "lab_account_id": matched_acc_id,
+                                    "account_name": acc_name_raw,
+                                    "account_type": acc_type,
+                                    "direction": direction,
+                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                    "username": username
+                                }
+                                so_filename = f"sig_so_{int(time.time())}_{username}_{t_id}.json"
+                                so_file = os.path.join(PENDING_SIGNALS_DIR, so_filename)
+                                if atomic_write_json(so_file, so_payload):
+                                    alert_state[so_state_key] = True
+                                    atomic_write_json(alert_state_file, alert_state)
+                                    log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-SCALE-OUT gespoolt: {sym} ({acc_name_raw}) -> Close: {close_qty}, Runner: {runner_qty}, SL: {scale_out_sl}")
+                                    scale_out_executed = True
+                                    
+                    if scale_out_executed:
+                        continue  # Überspringe MODIFY_STOP im aktuellen Lauf
+                    spool_skip = False
+                    for s_dir in [PENDING_SIGNALS_DIR, PROCESSING_SIGNALS_DIR, AWAITING_APPROVAL_DIR]:
+                        if os.path.exists(s_dir):
+                            for f_name in os.listdir(s_dir):
+                                if t_id in f_name:
+                                    spool_skip = True
+                                    break
+                        if spool_skip:
+                            break
+                    
+                    if not spool_skip:
+                        broker_acc = (matched_acc.get("broker_account_id") or matched_acc.get("broker_account") or "AUTO_ROUTED") if matched_acc else "AUTO_ROUTED"
+                        ts_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+                        sig_payload = {
+                            "action": "MODIFY_STOP",
+                            "symbol": sym,
+                            "instrument": sym,
+                            "stop_price": target_new_sl,
+                            "new_sl": target_new_sl,
+                            "trade_id": t_id,
+                            "account_id": broker_acc,
+                            "lab_account_id": matched_acc_id,
+                            "account_name": acc_name_raw,
+                            "account_type": acc_type,
+                            "direction": direction,
+                            "timestamp": ts_iso,
+                            "username": username
+                        }
+                        sig_filename = f"sig_mod_{int(time.time())}_{username}_{t_id}.json"
+                        sig_file = os.path.join(PENDING_SIGNALS_DIR, sig_filename)
+                        if atomic_write_json(sig_file, sig_payload):
+                            log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-MODIFY_STOP gespoolt: {sym} ({acc_name_raw}) -> Neuer SL: {target_new_sl}")
 
         # --- HIERARCHISCHE ALARM-STUFEN (Strict Descending) ---
         highest_alert_triggered = False
-        
+
         # Stufe 5: Maximal-Profit (+6.0 R)
         r60_key = f"{t_id}_r60"
         if current_r >= 6.0:
             if not alert_state.get(r60_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[r60_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     alerts.append((
                         r60_key,
                         f"👑 <b>MAXIMAL-PROFIT (+6.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: 50% Peak-Protection aktiv! SL strikt auf die Hälfte des offenen Buchgewinns nachziehen!"
                     ))
                     highest_alert_triggered = True
@@ -2738,11 +2930,15 @@ def check_open_trades(user_dir: str):
         r40_key = f"{t_id}_r40"
         if current_r >= 4.0:
             if not alert_state.get(r40_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[r40_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     alerts.append((
                         r40_key,
                         f"🔥 <b>TRAUM-PROFIT (+4.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Stop-Loss auf mindestens <b>+2.5 R</b> anheben (oder 3.0x ATR Trail)!"
                     ))
                     highest_alert_triggered = True
@@ -2753,11 +2949,15 @@ def check_open_trades(user_dir: str):
         r30_key = f"{t_id}_r30"
         if current_r >= 3.0:
             if not alert_state.get(r30_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[r30_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     alerts.append((
                         r30_key,
                         f"⚡ <b>PARABOLIK-SCHUTZ / CLIMAX (+3.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Parabolische Übertreibung absichern! Stop-Loss aggressiv auf mindestens +2.0 R nachziehen oder Bar-by-Bar eng am Vorperioden-Extremum trailen, um V-Reversals abzufangen."
                     ))
                     highest_alert_triggered = True
@@ -2768,28 +2968,36 @@ def check_open_trades(user_dir: str):
         r25_key = f"{t_id}_r25"
         if current_r >= 2.5:
             if not alert_state.get(r25_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[r25_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     alerts.append((
                         r25_key,
                         f"🎯 <b>GEWINNSICHERUNG (+2.5 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
+                        f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Stop-Loss jetzt auf mindestens <b>+1.0 R Reingewinn</b> nachziehen!"
                     ))
                     highest_alert_triggered = True
                 else:
                     alert_state[r25_key] = True
-                    
+
         # Stufe 1: Trailing-Stop Nachzug (+1.5 R)
         trail_key = f"{t_id}_trail"
         if current_r >= 1.5:
             is_improved = (target_new_sl > active_sl) if is_long else ((active_sl <= 0) or (target_new_sl < active_sl))
             if is_improved and not alert_state.get(trail_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[trail_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     if exit_mode == "HOME_RUN_TREND":
                         alerts.append((
                             trail_key,
                             f"🚀 <b>[HOME-RUN-TREND] TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Empfohlener Trail-SL: <b>{format_price(target_new_sl, sym)}</b> (Faktor: {trail_mult}x ATR)"
                         ))
                     else:
@@ -2797,24 +3005,37 @@ def check_open_trades(user_dir: str):
                             trail_key,
                             f"📈 <b>TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Modus: {str(exit_mode).replace('_', '-')}\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Empfohlener Trail-SL: <b>{format_price(target_new_sl, sym)}</b> (Faktor: {trail_mult}x ATR)"
                         ))
                     highest_alert_triggered = True
                 else:
                     alert_state[trail_key] = True
-                    
+
         # Stufe 0: Net-BE (+1.0 R / +1.5 R)
         be_key = f"{t_id}_be"
         if current_r >= be_threshold:
             if not alert_state.get(be_key):
-                if not highest_alert_triggered:
+                if is_live_auto_prop:
+                    alert_state[be_key] = True
+                    state_changed_in_check = True
+                elif not highest_alert_triggered:
                     scale_pct = 50 if exit_profile in ["prop_guard", "defensive_swing", "apex_commodity_scale", "commodity_scale"] or is_crypto or exit_mode == "DEFENSIVE_EMERGENCY" else 30
-                    if exit_mode == "DEFENSIVE_EMERGENCY":
+                    if is_runner_tranche:
+                        alerts.append((
+                            be_key,
+                            f"🛡️ <b>[{str(exit_mode).replace('_', '-')}] RUNNER NET-BE SICHERUNG: {html.escape(display_name)} ({direction})</b>\n"
+                            f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
+                            f"• Aktion: Teilverkauf ist bereits verbucht. Stop-Loss des Runners auf <b>Netto-Break-Even ({format_price(net_be, sym)})</b> sichern!"
+                        ))
+                    elif exit_mode == "DEFENSIVE_EMERGENCY":
                         alerts.append((
                             be_key,
                             f"🚨 <b>[DEFENSIVE-EMERGENCY] SLIPPAGE-SCHUTZ & FRÜHES NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>50% Teilverkauf</b> & Stop-Loss sofort auf <b>Netto-Break-Even</b> ziehen!"
                         ))
                     elif exit_mode == "TARGET_LOCKED" and not is_crypto:
@@ -2822,6 +3043,7 @@ def check_open_trades(user_dir: str):
                             be_key,
                             f"⚡ <b>[TARGET-LOCKED] APEX TIGHTENING: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>Keine Teilschließung</b>, SL zieht aggressiv auf 80% des Buchgewinns nach!"
                         ))
                     elif exit_mode == "FTMO_SWING":
@@ -2829,6 +3051,7 @@ def check_open_trades(user_dir: str):
                             be_key,
                             f"⚖️ <b>[FTMO-SWING] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>30% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
                         ))
                     elif is_crypto:
@@ -2836,6 +3059,7 @@ def check_open_trades(user_dir: str):
                             be_key,
                             f"🪙 <b>KRYPTO SCALE-OUT & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>{scale_pct}% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
                         ))
                     elif exit_mode == "PROP_DEFENSIVE":
@@ -2843,6 +3067,7 @@ def check_open_trades(user_dir: str):
                             be_key,
                             f"🛡️ <b>[PROP-DEFENSIVE] SCALE-OUT 50% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                            f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>50% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
                         ))
                     else:  # ALPHA_CASHFLOW & HOME_RUN_TREND
@@ -2851,6 +3076,7 @@ def check_open_trades(user_dir: str):
                                 be_key,
                                 f"🚀 <b>[HOME-RUN-TREND] NET-BE ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
                                 f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                                f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                                 f"• Aktion: <b>Kein Teilverkauf</b> (Home-Run Modus). SL auf Netto-Break-Even!"
                             ))
                         else:
@@ -2858,6 +3084,7 @@ def check_open_trades(user_dir: str):
                                 be_key,
                                 f"⚖️ <b>[ALPHA-CASHFLOW] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                                 f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
+                                f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                                 f"• Aktion: <b>30% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
                             ))
                     highest_alert_triggered = True
@@ -2871,9 +3098,13 @@ def check_open_trades(user_dir: str):
                 time_key,
                 f"⏳ <b>TIME-STOP WARNUNG: {html.escape(display_name)}</b>\n"
                 f"• Konto: {acc_name}\n"
+                f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                 f"• Haltedauer: {days_held} Tage (Erwartet: {int(atr_days)} Tage)\n"
                 f"• Aktion: Trade zeigt keine Dynamik. Schließung prüfen!"
             ))
+
+    if state_changed_in_check and alert_state_file:
+        atomic_write_json(alert_state_file, alert_state)
 
     if pending_closures:
         _atomic_update_journal_closures(journal_file, pending_closures)
@@ -2971,6 +3202,48 @@ def has_usd_forex_cluster_conflict(symbol: str, open_symbols: set) -> bool:
             return True
     return False
 
+
+DARWINEX_TO_YAHOO_MAP = {
+    "XAUUSD": "GC=F",
+    "XTIUSD": "CL=F",
+    "NDX": "NQ=F",
+    "EURUSD": "EURUSD=X",
+    "GBPUSD": "GBPUSD=X",
+    "USDJPY": "USDJPY=X",
+}
+
+DARWINEX_SCAN_WINDOWS = {
+    "EURUSD=X": {"tf": "1h", "session": (13, 0, 18, 0), "tz": "Europe/Berlin"},
+    "GBPUSD=X": {"tf": "4h", "session": (8, 0, 20, 30), "tz": "Europe/Berlin"},
+    "USDJPY=X": {"tf": "4h", "session": (8, 0, 20, 30), "tz": "Europe/Berlin"},
+    "GC=F": {"tf": "1h", "session": (9, 0, 18, 0), "tz": "Europe/Berlin"},
+    "CL=F": {"tf": "4h", "session": (9, 0, 18, 0), "tz": "Europe/Berlin"},
+    "NQ=F": {"tf": "1h", "session": (15, 30, 20, 30), "tz": "Europe/Berlin"},
+}
+
+DARWINEX_USD_FOREX_PAIRS = {"EURUSD", "GBPUSD", "USDJPY"}
+
+
+def map_darwinex_to_yahoo(symbol: str) -> str:
+    """Übersetzt ein Darwinex-Symbol (inkl. Aliase/Suffixe) in das zugehörige Yahoo-Scan-Symbol."""
+    dwx_sym = normalize_darwinex_symbol(symbol)
+    if dwx_sym in DARWINEX_TO_YAHOO_MAP:
+        return DARWINEX_TO_YAHOO_MAP[dwx_sym]
+    return normalize_symbol(symbol)
+
+
+def has_darwinex_usd_forex_cluster_conflict(symbol: str, open_symbols: set) -> bool:
+    """Prüft für Darwinex einen USD-Forex-Cluster-Konflikt strikt auf EURUSD/GBPUSD/USDJPY."""
+    sig_dwx = normalize_darwinex_symbol(symbol)
+    if sig_dwx not in DARWINEX_USD_FOREX_PAIRS:
+        return False
+    for osym in open_symbols:
+        open_dwx = normalize_darwinex_symbol(osym)
+        if open_dwx in DARWINEX_USD_FOREX_PAIRS and open_dwx != sig_dwx:
+            return True
+    return False
+
+
 def get_stopout_cooldown_seconds(tf: str) -> int:
     norm_tf = str(tf).strip().lower()
     if norm_tf == "1h":
@@ -3017,12 +3290,19 @@ def get_pending_entry_symbols_by_account(username: str) -> dict[str, set[str]]:
             if not norm_sym:
                 continue
 
+            matched_any_key = False
             for field in ("lab_account_id", "account_id", "account_name"):
                 raw_key = payload.get(field)
                 if raw_key is not None:
                     key_str = str(raw_key).strip()
                     if key_str and key_str.upper() != "AUTO_ROUTED":
                         result.setdefault(key_str, set()).add(norm_sym)
+                        matched_any_key = True
+
+            if not matched_any_key:
+                payload_acc_type = str(payload.get("account_type") or "").strip().lower()
+                if payload_acc_type == "darwinex" and payload_user == username:
+                    result.setdefault("__type__:darwinex", set()).add(norm_sym)
 
     return result
 
@@ -3062,23 +3342,43 @@ def run_watchlist_entry_screener():
 
         profile = safe_load_json(profile_file, default={})
         chat_id = str(profile.get("telegram_chat_id", "")).strip()
-        if not chat_id:
+        cfg = safe_load_json(config_file, default={})
+        lab_accs = cfg.get("lab_accounts", {})
+
+        has_active_darwinex = False
+        dwx_scan_tickers = []
+        if isinstance(lab_accs, dict):
+            for acc_key_cfg, acc in lab_accs.items():
+                if isinstance(acc, dict) and resolve_account_type(acc_key_cfg, acc) == "darwinex":
+                    if acc.get("active", True) is False or acc.get("enabled", True) is False:
+                        continue
+                    has_active_darwinex = True
+                    acc_tickers = acc.get("tickers", [])
+                    if isinstance(acc_tickers, list) and len(acc_tickers) > 0:
+                        for tk in acc_tickers:
+                            if str(tk or "").strip():
+                                dwx_scan_tickers.append(map_darwinex_to_yahoo(str(tk)))
+                    else:
+                        dwx_scan_tickers.extend(DARWINEX_TO_YAHOO_MAP.values())
+
+        if not chat_id and not has_active_darwinex:
             continue
 
-        cfg = safe_load_json(config_file, default={})
         w_t = [t["symbol"] for t in cfg.get("screener_tickers", []) if isinstance(t, dict) and t.get("symbol")]
         p_t = [t["symbol"] for t in cfg.get("prop_watchlist", []) if isinstance(t, dict) and t.get("symbol")]
 
         l_t = []
-        lab_accs = cfg.get("lab_accounts", {})
         if isinstance(lab_accs, dict):
-            for acc in lab_accs.values():
+            for acc_key_cfg, acc in lab_accs.items():
                 if isinstance(acc, dict):
+                    if resolve_account_type(acc_key_cfg, acc) == "darwinex":
+                        continue
                     acc_tickers = acc.get("tickers", [])
                     if isinstance(acc_tickers, list):
                         l_t.extend([str(tk) for tk in acc_tickers if tk])
 
-        wl_tickers_raw = set(w_t + p_t + l_t)
+        dwx_scan_set = {normalize_symbol(tk) for tk in dwx_scan_tickers if tk}
+        wl_tickers_raw = set(w_t + p_t + l_t + dwx_scan_tickers)
         combined_tickers = wl_tickers_raw.union(stammkader_syms)
         for t_raw in combined_tickers:
             t_orig = str(t_raw).strip().upper()
@@ -3089,7 +3389,9 @@ def run_watchlist_entry_screener():
             t = normalize_symbol(t_orig)
             
             if t not in user_tickers:
-                user_tickers[t] = {"tenants": []}
+                user_tickers[t] = {"tenants": [], "has_darwinex": False}
+            if has_active_darwinex and t in dwx_scan_set and t in DARWINEX_SCAN_WINDOWS:
+                user_tickers[t]["has_darwinex"] = True
             
             exists = False
             for tenant in user_tickers[t]["tenants"]:
@@ -3158,9 +3460,20 @@ def run_watchlist_entry_screener():
             start_minutes = sess_start_h * 60 + sess_start_m
             end_minutes = sess_end_h * 60 + sess_end_m
 
+            in_base_session = (start_minutes <= curr_minutes <= end_minutes)
+            in_darwinex_session = False
+            if data.get("has_darwinex") and norm_sym in DARWINEX_SCAN_WINDOWS:
+                dwx_win = DARWINEX_SCAN_WINDOWS[norm_sym]
+                dwx_s_h, dwx_s_m, dwx_e_h, dwx_e_m = dwx_win["session"]
+                dwx_min = berlin_now.hour * 60 + berlin_now.minute
+                if berlin_now.weekday() < 5 and (dwx_s_h * 60 + dwx_s_m) <= dwx_min <= (dwx_e_h * 60 + dwx_e_m):
+                    in_darwinex_session = True
+
             # 2. Harter Session-Guard (Verhindert yfinance-Aufruf)
-            if curr_minutes < start_minutes or curr_minutes > end_minutes:
+            if not in_base_session and not in_darwinex_session:
                 continue
+            if in_darwinex_session and not in_base_session:
+                local_now = berlin_now
                 
             CME_MICROS = {"MNQ", "MES", "MYM", "M2K", "MCL", "MGC", "SIL", "QG", "MHG", "NQ", "ES", "YM", "RTY", "CL", "GC", "SI", "NG", "HG", "M6E", "6E"}
             is_cme_future = ("=F" in norm_sym or sym_u in CME_MICROS)
@@ -3374,7 +3687,10 @@ def run_watchlist_entry_screener():
 
                 journal_path = os.path.join(user_dir, "trade_journal.csv")
                 tenant_open_symbols_by_acc = {}
+                tenant_open_list_by_acc = {}
                 cooldown_active = False
+                sig_dwx_sym = normalize_darwinex_symbol(sym_u)
+                now_berlin_cd = get_berlin_now()
 
                 if os.path.exists(journal_path):
                     import csv
@@ -3385,16 +3701,22 @@ def run_watchlist_entry_screener():
                                 for row in reader:
                                     r_status = str(row.get("status", "")).strip().upper()
                                     r_acc = str(row.get("account_name", "")).strip()
-                                    r_sym_raw = str(row.get("symbol", "")).strip().upper().split()[0]
+                                    r_sym_parts = str(row.get("symbol", "")).strip().upper().split()
+                                    r_sym_raw = r_sym_parts[0] if r_sym_parts else ""
                                     row_sym = normalize_symbol(r_sym_raw)
+                                    row_dwx_sym = normalize_darwinex_symbol(r_sym_raw)
                                     r_dir = str(row.get("direction", "")).strip().upper()
+                                    same_sym_cd = (row_sym == norm_sym) or (
+                                        sig_dwx_sym in DARWINEX_TO_YAHOO_MAP and row_dwx_sym == sig_dwx_sym
+                                    )
 
                                     if r_status == "OPEN":
                                         if r_acc not in tenant_open_symbols_by_acc:
                                             tenant_open_symbols_by_acc[r_acc] = set()
                                         tenant_open_symbols_by_acc[r_acc].add(row_sym)
+                                        tenant_open_list_by_acc.setdefault(r_acc, []).append(r_sym_raw)
 
-                                    elif r_status == "CLOSED" and row_sym == norm_sym and r_dir == sig_dir_str:
+                                    elif r_status == "CLOSED" and same_sym_cd and r_dir == sig_dir_str:
                                         reason = str(row.get("exit_reason", "")).upper()
                                         try:
                                             pnl = float(str(row.get("pnl_eur", "0.0")).replace(',', '.'))
@@ -3406,15 +3728,31 @@ def run_watchlist_entry_screener():
                                             cooldown_sec = get_stopout_cooldown_seconds(tf)
                                             exit_date_str = str(row.get("exit_date", "")).strip()
                                             if exit_date_str:
-                                                try:
-                                                    dt = datetime.datetime.strptime(exit_date_str, "%d/%m/%Y %H:%M")
-                                                    dt = dt.replace(tzinfo=datetime.timezone.utc)
-                                                    now_utc_tmp = datetime.datetime.now(datetime.timezone.utc)
-                                                    if (now_utc_tmp - dt).total_seconds() < cooldown_sec:
+                                                dt_parsed = None
+                                                for dt_fmt in ("%d/%m/%Y %H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S"):
+                                                    try:
+                                                        dt_parsed = datetime.datetime.strptime(exit_date_str, dt_fmt)
+                                                        break
+                                                    except ValueError:
+                                                        continue
+                                                if dt_parsed is None:
+                                                    try:
+                                                        iso_s = exit_date_str[:-1] + "+00:00" if exit_date_str.endswith(("Z", "z")) else exit_date_str
+                                                        dt_parsed = datetime.datetime.fromisoformat(iso_s)
+                                                    except ValueError:
+                                                        dt_parsed = None
+                                                if dt_parsed is not None:
+                                                    if dt_parsed.tzinfo is None:
+                                                        dt_cmp = dt_parsed.replace(tzinfo=now_berlin_cd.tzinfo)
+                                                        delta_sec = (now_berlin_cd - dt_cmp).total_seconds()
+                                                    else:
+                                                        delta_sec = (
+                                                            now_berlin_cd.astimezone(datetime.timezone.utc)
+                                                            - dt_parsed.astimezone(datetime.timezone.utc)
+                                                        ).total_seconds()
+                                                    if -300 <= delta_sec < cooldown_sec:
                                                         cooldown_active = True
                                                         break
-                                                except ValueError:
-                                                    pass
                     except Exception as e:
                         log(f"Fehler beim Journal-Lesen für {uname}: {e}")
 
@@ -3427,7 +3765,15 @@ def run_watchlist_entry_screener():
                 for acc_key, acc in lab_accs.items():
                     if not isinstance(acc, dict):
                         continue
-                        
+                    if acc.get("active", True) is False or acc.get("enabled", True) is False:
+                        continue
+
+                    acc_type_pre = resolve_account_type(acc_key, acc)
+                    audit_dna = (
+                        dict(dna, **DARWINEX_SCAN_WINDOWS[norm_sym])
+                        if (acc_type_pre == "darwinex" and norm_sym in DARWINEX_SCAN_WINDOWS)
+                        else dna
+                    )
                     is_valid, a_type = audit_account_for_signal(
                         acc_key=acc_key,
                         acc=acc,
@@ -3436,30 +3782,77 @@ def run_watchlist_entry_screener():
                         score=score,
                         setup_type=setup_type,
                         now_dt=now,
-                        dna=dna,
-                        stammkader_set=stammkader_syms
+                        dna=audit_dna,
+                        stammkader_set=stammkader_syms,
+                        entry_price=c_p,
+                        sl_price=sl,
                     )
                     if is_valid:
                         acc_name_cfg = str(acc.get("name") or "").strip()
-                        open_syms = set(tenant_open_symbols_by_acc.get(acc_name_cfg, set()))
+                        acc_lookup_keys = [
+                            k for k in (
+                                str(acc_key).strip(),
+                                str(acc.get("id") or "").strip(),
+                                str(acc.get("broker_account_id") or acc.get("broker_account") or "").strip(),
+                                acc_name_cfg,
+                            )
+                            if k and k.upper() != "AUTO_ROUTED"
+                        ]
+                        open_syms = set()
+                        open_raw_entries = []
+                        seen_open_keys = set()
+                        for lk in acc_lookup_keys:
+                            if lk in seen_open_keys:
+                                continue
+                            seen_open_keys.add(lk)
+                            if lk in tenant_open_symbols_by_acc:
+                                open_syms.update(tenant_open_symbols_by_acc[lk])
+                            if lk in tenant_open_list_by_acc:
+                                open_raw_entries.extend(tenant_open_list_by_acc[lk])
+
+                        pending_syms = set()
+                        for lookup_key in acc_lookup_keys:
+                            if lookup_key in pending_by_acc:
+                                pending_syms.update(pending_by_acc[lookup_key])
+                        if a_type == "darwinex" and "__type__:darwinex" in pending_by_acc:
+                            pending_syms.update(pending_by_acc["__type__:darwinex"])
+
                         effective_open_syms = set(open_syms)
-                        for lookup_key in (
-                            str(acc_key).strip(),
-                            str(acc.get("id") or "").strip(),
-                            str(acc.get("broker_account_id") or acc.get("broker_account") or "").strip(),
-                            acc_name_cfg,
-                        ):
-                            if lookup_key and lookup_key.upper() != "AUTO_ROUTED" and lookup_key in pending_by_acc:
-                                effective_open_syms.update(pending_by_acc[lookup_key])
-                        
-                        if norm_sym in effective_open_syms:
-                            continue
-                        if a_type == "apex" and len(effective_open_syms) > 0:
-                            continue
-                        if a_type == "eod_futures" and len(effective_open_syms) >= 2:
-                            continue
-                        if a_type == "ftmo" and has_usd_forex_cluster_conflict(norm_sym, effective_open_syms):
-                            continue
+                        effective_open_syms.update(pending_syms)
+
+                        if a_type == "darwinex":
+                            dwx_sig_sym = normalize_darwinex_symbol(sym_u)
+                            dwx_open_syms = {
+                                normalize_darwinex_symbol(s)
+                                for s in open_raw_entries
+                                if normalize_darwinex_symbol(s)
+                            }
+                            dwx_pending_syms = {
+                                normalize_darwinex_symbol(s)
+                                for s in pending_syms
+                                if normalize_darwinex_symbol(s)
+                            }
+                            dwx_effective_syms = dwx_open_syms.union(dwx_pending_syms)
+                            dwx_pending_only = dwx_pending_syms - dwx_open_syms
+                            dwx_active_count = max(
+                                len(open_raw_entries) + len(dwx_pending_only),
+                                len(dwx_effective_syms),
+                            )
+                            if dwx_sig_sym in dwx_effective_syms:
+                                continue
+                            if dwx_active_count >= 3:
+                                continue
+                            if has_darwinex_usd_forex_cluster_conflict(dwx_sig_sym, dwx_effective_syms):
+                                continue
+                        else:
+                            if norm_sym in effective_open_syms:
+                                continue
+                            if a_type == "apex" and len(effective_open_syms) > 0:
+                                continue
+                            if a_type == "eod_futures" and len(effective_open_syms) >= 2:
+                                continue
+                            if a_type == "ftmo" and has_usd_forex_cluster_conflict(norm_sym, effective_open_syms):
+                                continue
                         matched_accounts.append((acc, a_type))
                         matched_acc_keys[id(acc)] = acc_key
                         all_matched_account_names.append(acc.get("name", "Unbekannt"))
@@ -3527,21 +3920,36 @@ def run_watchlist_entry_screener():
                         acc_key_val = matched_acc_keys.get(id(acc), "")
                         acc_id_val = acc.get("id") or acc_key_val
                         acc_name_val = acc.get("name", acc_id_val)
-                        acc_exec_mode = str(acc.get("execution_mode", "LIVE_AUTO")).strip().upper()
+                        acc_exec_mode = str(acc.get("execution_mode") or "LIVE_AUTO").strip().upper()
                         
-                        acc_size_fallback = 100000.0 if account_type in ["ftmo", "eod_futures"] else (50000.0 if account_type == "apex" else 10000.0)
+                        acc_size_fallback = 100000.0 if account_type in ["ftmo", "eod_futures", "darwinex"] else (50000.0 if account_type == "apex" else 10000.0)
                         raw_size = acc.get("account_size")
                         parsed_size = float(raw_size) if raw_size is not None and str(raw_size).replace('.','',1).isdigit() else acc_size_fallback
                         
-                        def_daily = 0.0 if account_type == "eod_futures" else (parsed_size * 0.05 if account_type == "ftmo" else 1250.0)
+                        def_daily = 0.0 if account_type in ["eod_futures", "darwinex"] else (parsed_size * 0.05 if account_type == "ftmo" else 1250.0)
                         raw_daily = acc.get("daily_buffer")
                         parsed_daily = float(raw_daily) if raw_daily is not None else def_daily
 
-                        def_max_dd = 3000.0 if account_type == "eod_futures" else (parsed_size * 0.10 if account_type == "ftmo" else 2500.0)
+                        def_max_dd = 3000.0 if account_type == "eod_futures" else (parsed_size * 0.10 if account_type in ["ftmo", "darwinex"] else 2500.0)
                         raw_max_dd = acc.get("max_dd_buffer")
                         parsed_max_dd = float(raw_max_dd) if raw_max_dd is not None else def_max_dd
 
                         acc_exit_prof, acc_exit_mode = resolve_account_exit_mode(acc, account_type, setup_type, sym_u)
+                        if acc_exit_mode == "TARGET_LOCKED":
+                            acc_eff_tp = round_to_tick(c_p + ((2.5 if setup_type == "B" else 2.0) * risk * dir_m), sym_u)
+                            acc_max_slip = round_to_tick((acc_eff_tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "FTMO_SWING" and setup_type == "B":
+                            acc_eff_tp = 0.0
+                            acc_max_slip = round_to_tick((tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "PROP_DEFENSIVE" and setup_type == "B":
+                            acc_eff_tp = round_to_tick(c_p + (2.5 * risk * dir_m), sym_u)
+                            acc_max_slip = round_to_tick((acc_eff_tp + 1.25 * sl) / 2.25, sym_u)
+                        elif acc_exit_mode == "HOME_RUN_TREND":
+                            acc_eff_tp = 0.0
+                            acc_max_slip = round_to_tick((tp + 1.25 * sl) / 2.25, sym_u)
+                        else:
+                            acc_eff_tp = tp
+                            acc_max_slip = round_to_tick((acc_eff_tp + 1.25 * sl) / 2.25, sym_u)
 
                         signal_payload = {
                             "account_id": broker_acc,
@@ -3551,7 +3959,7 @@ def run_watchlist_entry_screener():
                             "execution_mode": acc_exec_mode,
                             "exit_profile": acc_exit_prof,
                             "exit_mode": acc_exit_mode,
-                            "balance": float(acc.get("account_size", acc_size_fallback)),
+                            "balance": parsed_size,
                             "account_size": parsed_size,
                             "daily_buffer": parsed_daily,
                             "max_dd_buffer": parsed_max_dd,
@@ -3566,12 +3974,12 @@ def run_watchlist_entry_screener():
                             "stop_distance_points": abs(c_p - sl),
                             "stop_loss_distance": abs(c_p - sl),
                             "stop_loss": sl,
-                            "take_profit": eff_tp,
+                            "take_profit": acc_eff_tp,
                             "sl_price": sl,
                             "sl": sl,
-                            "tp_price": eff_tp,
-                            "tp": eff_tp,
-                            "max_limit_price": max_slip_price,
+                            "tp_price": acc_eff_tp,
+                            "tp": acc_eff_tp,
+                            "max_limit_price": acc_max_slip,
                             "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                             "username": uname
                         }
@@ -3637,7 +4045,7 @@ def run_watchlist_entry_screener():
                         str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO"
                         and not is_crypto
                         and (
-                            a_type in ("apex", "eod_futures", "ftmo")
+                            a_type in ("apex", "eod_futures", "ftmo", "darwinex")
                             or (a_type == "private" and bool(SWING_SEMI_AUTO_BOT_TOKEN))
                         )
                     )
@@ -3650,7 +4058,7 @@ def run_watchlist_entry_screener():
                         
                     accounts_str = "\n".join(account_badges)
                     
-                    has_prop = any(a_type in ["apex", "eod_futures", "ftmo"] for acc, a_type in non_semi_accounts)
+                    has_prop = any(a_type in ["apex", "eod_futures", "ftmo", "darwinex"] for acc, a_type in non_semi_accounts)
                     has_private = any(a_type == "private" for acc, a_type in non_semi_accounts)
                     
                     routing_blocks = []
@@ -3701,7 +4109,7 @@ def run_watchlist_entry_screener():
 <b>Handelszeit:</b> Session aktiv
 ⚠️ <i>Rules Never Bend — Prüfe Spread vor Orderaufgabe.</i>"""
 
-                    if cid not in sent_chat_ids:
+                    if cid and cid not in sent_chat_ids:
                         if send_telegram_message(msg, cid):
                             any_delivered = True
                             sent_chat_ids.add(cid)
@@ -5533,10 +5941,670 @@ def run_tests():
         log(f"[FAIL] Forex 5,0-Pip-Mindest-SL-Vorfilter (Unit:{t28_unit_ok}, R1:{t28_run1_ok}, R2:{t28_run2_ok}){err_suffix_28}")
         all_passed = False
 
+    # 29. TEST: DARWINEX 6-EDGE-MATRIX, CLUSTER-DIFFERENZIERUNG, SPOOLER-TAGGING & EOD-/WEEKEND-WEICHE
+    t29_a_ok = False
+    t29_b_ok = False
+    t29_c_ok = False
+    t29_d_ok = False
+    t29_error = None
+
+    old_users_29 = globals().get("USERS_DIR")
+    old_pending_29 = PENDING_SIGNALS_DIR
+    old_processing_29 = PROCESSING_SIGNALS_DIR
+    old_awaiting_29 = globals().get("AWAITING_APPROVAL_DIR")
+    old_state_29 = globals().get("ALERT_STATE_FILE")
+    old_inbox_29 = globals().get("SIGNAL_INBOX_FILE")
+    old_ny_29 = globals().get("get_ny_now")
+    old_ber_29 = globals().get("get_berlin_now")
+    old_price_29 = globals().get("get_current_price")
+    old_send_tg_29 = globals().get("send_telegram_message")
+    old_yf_download_29 = yf.download
+    old_mem_locks_29 = set(_IN_MEMORY_LOCKS)
+
+    t29_root = tempfile.mkdtemp(prefix="test29_")
+    t29_users = os.path.join(t29_root, "users")
+    t29_user_dir = os.path.join(t29_users, "admin_darwinex")
+    t29_pending = os.path.join(t29_root, "signals", "01_pending")
+    t29_processing = os.path.join(t29_root, "signals", "02_processing")
+    t29_awaiting = os.path.join(t29_root, "signals", "05_awaiting_approval")
+    t29_state_dir = os.path.join(t29_root, "state")
+    t29_state_file = os.path.join(t29_state_dir, "alert_state.json")
+    t29_inbox_file = os.path.join(t29_state_dir, "signal_inbox.json")
+
+    try:
+        os.makedirs(t29_user_dir, exist_ok=True)
+        os.makedirs(t29_pending, exist_ok=True)
+        os.makedirs(t29_processing, exist_ok=True)
+        os.makedirs(t29_awaiting, exist_ok=True)
+        os.makedirs(t29_state_dir, exist_ok=True)
+
+        globals()["USERS_DIR"] = t29_users
+        PENDING_SIGNALS_DIR = t29_pending
+        PROCESSING_SIGNALS_DIR = t29_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t29_awaiting
+        globals()["ALERT_STATE_FILE"] = t29_state_file
+        globals()["SIGNAL_INBOX_FILE"] = t29_inbox_file
+        globals()["send_telegram_message"] = lambda message, chat_id_target=None: True
+
+        try:
+            t29_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t29_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t29_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t29_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        # a) Symbol-Normalisierung, Kontotyp & Exit-Modus
+        assert normalize_darwinex_symbol("GC=F") == "XAUUSD"
+        assert normalize_darwinex_symbol("MGC") == "XAUUSD"
+        assert normalize_darwinex_symbol("CL=F") == "XTIUSD"
+        assert normalize_darwinex_symbol("MCL") == "XTIUSD"
+        assert normalize_darwinex_symbol("NQ=F") == "NDX"
+        assert normalize_darwinex_symbol("MNQ") == "NDX"
+        assert normalize_darwinex_symbol("EURUSD=X") == "EURUSD"
+
+        dwx_acc_29 = {
+            "id": "darwinex_zero",
+            "name": "Darwinex Zero Live",
+            "account_type": "darwinex",
+            "execution_mode": "LIVE_AUTO",
+            "broker_account_id": "DWX_MT5_1",
+            "tickers": [],
+            "direction": "both",
+            "min_score": 0,
+            "allowed_setups": ["A", "B"],
+        }
+        assert resolve_account_type("darwinex_zero", dwx_acc_29) == "darwinex"
+        assert resolve_account_exit_mode(dwx_acc_29, "darwinex", "B", "NQ=F")[1] == "TARGET_LOCKED"
+        assert resolve_account_exit_mode(dwx_acc_29, "darwinex", "B", "NDX")[1] == "TARGET_LOCKED"
+        assert resolve_account_exit_mode(dwx_acc_29, "darwinex", "B", "GC=F")[1] == "FTMO_SWING"
+        assert resolve_account_exit_mode(dwx_acc_29, "darwinex", "B", "XAUUSD")[1] == "FTMO_SWING"
+        assert resolve_account_exit_mode(dwx_acc_29, "darwinex", "B", "USDJPY=X")[1] == "FTMO_SWING"
+        t29_a_ok = True
+
+        # b) Edge-Gatekeeper (audit_account_for_signal)
+        t29_dt_ny_ok = datetime.datetime(2026, 11, 10, 11, 2, 0, tzinfo=t29_tz_ny)
+        t29_dt_ber_ok = datetime.datetime(2026, 11, 10, 17, 2, 0, tzinfo=t29_tz_ber)
+        globals()["get_ny_now"] = lambda: t29_dt_ny_ok
+        globals()["get_berlin_now"] = lambda: t29_dt_ber_ok
+
+        t29_dna_open = {"session": (0, 0, 23, 59), "tz": "Europe/Berlin"}
+
+        # Gold (GC=F / XAUUSD)
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "GC=F", False, 65, "B", t29_dt_ber_ok, t29_dna_open, entry_price=2620.0, sl_price=2600.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "XAUUSD", False, 65, "B", t29_dt_ber_ok, t29_dna_open, entry_price=2620.0, sl_price=2600.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "GC=F", False, 80, "A", t29_dt_ber_ok, t29_dna_open, entry_price=2620.0, sl_price=2600.0)[0] is False
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "XAUUSD", False, 65, "B", t29_dt_ber_ok, t29_dna_open, entry_price=2630.0, sl_price=2600.0)[0] is False
+
+        # Nasdaq (NQ=F / NDX)
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "NQ=F", False, 60, "A", t29_dt_ber_ok, t29_dna_open, entry_price=20050.0, sl_price=20000.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "NDX", False, 60, "A", t29_dt_ber_ok, t29_dna_open, entry_price=20050.0, sl_price=20000.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "NQ=F", False, 60, "A", t29_dt_ber_ok, t29_dna_open, entry_price=20070.0, sl_price=20000.0)[0] is False
+
+        # Rohoel (CL=F / XTIUSD)
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "CL=F", False, 70, "B", t29_dt_ber_ok, t29_dna_open, entry_price=72.0, sl_price=70.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "XTIUSD", False, 70, "B", t29_dt_ber_ok, t29_dna_open, entry_price=72.0, sl_price=70.0) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "CL=F", False, 65, "B", t29_dt_ber_ok, t29_dna_open, entry_price=72.0, sl_price=70.0)[0] is False
+
+        # Devisen & Fremdwerte
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "EURUSD=X", False, 70, "A", t29_dt_ber_ok, t29_dna_open, entry_price=1.09060, sl_price=1.09000) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "EURUSD=X", False, 85, "B", t29_dt_ber_ok, t29_dna_open, entry_price=1.09060, sl_price=1.09000)[0] is False
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "GBPUSD=X", False, 70, "B", t29_dt_ber_ok, t29_dna_open, entry_price=1.27060, sl_price=1.27000) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "USDJPY=X", False, 60, "B", t29_dt_ber_ok, t29_dna_open, entry_price=155.060, sl_price=155.000) == (True, "darwinex")
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "AAPL", False, 85, "B", t29_dt_ber_ok, t29_dna_open, entry_price=200.0, sl_price=195.0)[0] is False
+        assert audit_account_for_signal("darwinex_zero", dwx_acc_29, "ES=F", False, 85, "B", t29_dt_ber_ok, t29_dna_open, entry_price=5800.0, sl_price=5790.0)[0] is False
+        t29_b_ok = True
+
+        # c) Differenzierter USD-Cluster- & 3-Positions-Kapazitaets-Guard im Screener
+        atomic_write_json(
+            os.path.join(t29_user_dir, "user_profile.json"),
+            {"telegram_chat_id": "777000333"},
+        )
+        atomic_write_json(
+            os.path.join(t29_user_dir, "ticker_config.json"),
+            {"lab_accounts": {"darwinex_zero": dwx_acc_29}},
+        )
+
+        t29_idx_1h = pd.date_range(
+            end=datetime.datetime(2026, 11, 10, 15, 0, tzinfo=datetime.timezone.utc),
+            periods=220,
+            freq="1h",
+        )
+        t29_gc_closes = [2500.0 + i * 0.5 for i in range(200)] + [
+            2602.0, 2605.0, 2608.0, 2612.0, 2616.0, 2620.0, 2624.0, 2628.0, 2630.0, 2632.0,
+            2628.0, 2624.0, 2620.0, 2616.0, 2613.0, 2610.0, 2608.0, 2606.0, 2605.0, 2605.0,
+        ]
+        t29_gc_highs = [c + 1.0 for c in t29_gc_closes]
+        t29_gc_lows = [c - 1.0 for c in t29_gc_closes]
+        for k_idx in range(196, 220):
+            t29_gc_lows[k_idx] = max(t29_gc_lows[k_idx], 2590.0)
+        t29_gc_lows[-1] = 2590.0
+        t29_gc_highs[209] = 2645.0
+        t29_df_gc = pd.DataFrame(
+            {"Open": t29_gc_closes, "High": t29_gc_highs, "Low": t29_gc_lows, "Close": t29_gc_closes, "Volume": [1000] * 220},
+            index=t29_idx_1h,
+        )
+
+        t29_idx_4h_src = pd.date_range(
+            end=datetime.datetime(2026, 11, 10, 15, 0, tzinfo=datetime.timezone.utc),
+            periods=880,
+            freq="1h",
+        )
+        t29_gbp_4h = [1.20000 + i * 0.00030 for i in range(200)] + [
+            1.26050, 1.26150, 1.26250, 1.26350, 1.26450, 1.26550, 1.26650, 1.26750, 1.26850, 1.26900,
+            1.26800, 1.26700, 1.26600, 1.26500, 1.26400, 1.26300, 1.26200, 1.26150, 1.26100, 1.26050,
+        ]
+        t29_gbp_closes = [v for v in t29_gbp_4h for _ in range(4)]
+        t29_gbp_highs = [round(c + 0.00030, 5) for c in t29_gbp_closes]
+        t29_gbp_lows = [round(c - 0.00030, 5) for c in t29_gbp_closes]
+        for k_idx in range(len(t29_gbp_lows) - 96, len(t29_gbp_lows)):
+            t29_gbp_lows[k_idx] = max(t29_gbp_lows[k_idx], 1.25800)
+        t29_gbp_lows[-1] = 1.25800
+        t29_gbp_highs[-40] = 1.27200
+        t29_df_gbp = pd.DataFrame(
+            {"Open": t29_gbp_closes, "High": t29_gbp_highs, "Low": t29_gbp_lows, "Close": t29_gbp_closes, "Volume": [1000] * 880},
+            index=t29_idx_4h_src,
+        )
+
+        t29_nq_closes = [19000.0 + i * 5.0 for i in range(200)] + [
+            20005.0, 20018.0, 20030.0, 20045.0, 20060.0, 20075.0, 20090.0, 20105.0, 20115.0, 20120.0,
+            20110.0, 20095.0, 20080.0, 20065.0, 20050.0, 20040.0, 20030.0, 20022.0, 20018.0, 20015.0,
+        ]
+        t29_nq_highs = [c + 5.0 for c in t29_nq_closes]
+        t29_nq_lows = [c - 5.0 for c in t29_nq_closes]
+        for k_idx in range(196, 220):
+            t29_nq_lows[k_idx] = max(t29_nq_lows[k_idx], 19985.0)
+        t29_nq_highs[209] = 20135.0
+        t29_df_nq = pd.DataFrame(
+            {"Open": t29_nq_closes, "High": t29_nq_highs, "Low": t29_nq_lows, "Close": t29_nq_closes, "Volume": [1000] * 220},
+            index=t29_idx_1h,
+        )
+
+        t29_active_dfs = {"GBPUSD=X": t29_df_gbp, "GC=F": t29_df_gc}
+
+        def _mock_yf_download_29(tickers, *args, **kwargs):
+            syms = [tickers] if isinstance(tickers, str) else list(tickers)
+            if len(syms) == 1:
+                sym_req = str(syms[0]).strip().upper()
+                if sym_req in t29_active_dfs:
+                    return t29_active_dfs[sym_req].copy()
+            return pd.DataFrame()
+
+        yf.download = _mock_yf_download_29
+
+        t29_journal_path = os.path.join(t29_user_dir, "trade_journal.csv")
+        pd.DataFrame([{
+            "id": "T29_OPEN_EUR",
+            "status": "OPEN",
+            "symbol": "EURUSD=X",
+            "account_name": "Darwinex Zero Live",
+            "direction": "Long",
+            "entry_price": 1.09000,
+            "sl_price": 1.08500,
+            "exit_date": "",
+            "exit_reason": "",
+            "pnl_eur": 0.0,
+        }]).to_csv(t29_journal_path, index=False)
+
+        _IN_MEMORY_LOCKS.clear()
+        run_watchlist_entry_screener()
+
+        c1_files = sorted(f for f in os.listdir(t29_pending) if f.endswith(".json") and not f.startswith("."))
+        assert len(c1_files) == 1
+        c1_payload = safe_load_json(os.path.join(t29_pending, c1_files[0]), default={})
+        assert c1_payload.get("symbol") == "GC=F"
+        assert c1_payload.get("account_type") == "darwinex"
+        assert c1_payload.get("username") == "admin_darwinex"
+        assert c1_payload.get("exit_mode") == "FTMO_SWING"
+        assert all("GBPUSD" not in f for f in c1_files)
+
+        # 3 offene Positionen -> 4. Signal (NQ=F) muss geblockt werden
+        for f_name in os.listdir(t29_pending):
+            os.remove(os.path.join(t29_pending, f_name))
+        if os.path.exists(t29_state_file):
+            os.remove(t29_state_file)
+        if os.path.exists(t29_inbox_file):
+            os.remove(t29_inbox_file)
+        _IN_MEMORY_LOCKS.clear()
+
+        pd.DataFrame([
+            {"id": "T29_CAP_1", "status": "OPEN", "symbol": "EURUSD=X", "account_name": "Darwinex Zero Live", "direction": "Long", "entry_price": 1.09000, "sl_price": 1.08500, "exit_date": "", "exit_reason": "", "pnl_eur": 0.0},
+            {"id": "T29_CAP_2", "status": "OPEN", "symbol": "XAUUSD", "account_name": "Darwinex Zero Live", "direction": "Long", "entry_price": 2600.0, "sl_price": 2585.0, "exit_date": "", "exit_reason": "", "pnl_eur": 0.0},
+            {"id": "T29_CAP_3", "status": "OPEN", "symbol": "XTIUSD", "account_name": "Darwinex Zero Live", "direction": "Long", "entry_price": 72.0, "sl_price": 70.0, "exit_date": "", "exit_reason": "", "pnl_eur": 0.0},
+        ]).to_csv(t29_journal_path, index=False)
+
+        t29_active_dfs = {"NQ=F": t29_df_nq}
+        run_watchlist_entry_screener()
+
+        c2_files = [f for f in os.listdir(t29_pending) if f.endswith(".json") and not f.startswith(".")]
+        assert len(c2_files) == 0
+        t29_c_ok = True
+
+        # d) Differenzierte EOD- & Wochenendschluss-Logik in check_open_trades
+        for f_name in os.listdir(t29_pending):
+            os.remove(os.path.join(t29_pending, f_name))
+        t29_user_state = os.path.join(t29_user_dir, "alert_state.json")
+        if os.path.exists(t29_user_state):
+            os.remove(t29_user_state)
+
+        pd.DataFrame([
+            {
+                "id": "T29_NDX", "status": "OPEN", "symbol": "NDX", "account_name": "Darwinex Zero Live",
+                "direction": "Long", "entry_price": 20000.0, "sl_price": 19960.0, "initial_sl_price": 19960.0,
+                "current_sl": 0.0, "position_size": 0.10, "point_value": 1.0, "fx_rate": 1.0, "est_fees_eur": 1.0,
+            },
+            {
+                "id": "T29_XAU", "status": "OPEN", "symbol": "XAUUSD", "account_name": "Darwinex Zero Live",
+                "direction": "Long", "entry_price": 2600.0, "sl_price": 2585.0, "initial_sl_price": 2585.0,
+                "current_sl": 0.0, "position_size": 0.10, "point_value": 1.0, "fx_rate": 1.0, "est_fees_eur": 1.0,
+            },
+            {
+                "id": "T29_JPY", "status": "OPEN", "symbol": "USDJPY=X", "account_name": "Darwinex Zero Live",
+                "direction": "Long", "entry_price": 155.000, "sl_price": 154.500, "initial_sl_price": 154.500,
+                "current_sl": 0.0, "position_size": 0.10, "point_value": 1.0, "fx_rate": 1.0, "est_fees_eur": 1.0,
+            },
+        ]).to_csv(t29_journal_path, index=False)
+
+        t29_neutral_prices = {
+            "NDX": 20005.0,
+            "NQ=F": 20005.0,
+            "XAUUSD": 2601.0,
+            "GC=F": 2601.0,
+            "USDJPY=X": 155.050,
+            "USDJPY": 155.050,
+        }
+        globals()["get_current_price"] = lambda sym, ttl=15: t29_neutral_prices.get(str(sym).strip().upper(), 100.0)
+
+        # Mittwoch 16:15 ET / 22:15 MEZ -> nur NDX wird geflattet
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 11, 16, 15, 0, tzinfo=t29_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 11, 22, 15, 0, tzinfo=t29_tz_ber)
+
+        check_open_trades(t29_user_dir)
+        d1_files = sorted(f for f in os.listdir(t29_pending) if f.startswith("sig_flatten_") and f.endswith(".json"))
+        assert len(d1_files) == 1
+        d1_payload = safe_load_json(os.path.join(t29_pending, d1_files[0]), default={})
+        assert d1_payload.get("action") == "FLATTEN_POSITION"
+        assert d1_payload.get("trade_id") == "T29_NDX"
+        assert d1_payload.get("symbol") == "NDX"
+        assert d1_payload.get("account_type") == "darwinex"
+        assert d1_payload.get("username") == "admin_darwinex"
+
+        # Freitag 21:35 MEZ (15:35 ET) -> auch XAUUSD und USDJPY=X werden vor dem Wochenende geflattet
+        for f_name in os.listdir(t29_pending):
+            os.remove(os.path.join(t29_pending, f_name))
+        if os.path.exists(t29_user_state):
+            os.remove(t29_user_state)
+
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 13, 15, 35, 0, tzinfo=t29_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 13, 21, 35, 0, tzinfo=t29_tz_ber)
+
+        check_open_trades(t29_user_dir)
+        d2_files = sorted(f for f in os.listdir(t29_pending) if f.startswith("sig_flatten_") and f.endswith(".json"))
+        d2_payloads = [safe_load_json(os.path.join(t29_pending, f), default={}) for f in d2_files]
+        d2_by_tid = {str(p.get("trade_id")): p for p in d2_payloads}
+
+        assert "T29_XAU" in d2_by_tid
+        assert "T29_JPY" in d2_by_tid
+        for tid_req in ("T29_XAU", "T29_JPY"):
+            assert d2_by_tid[tid_req].get("action") == "FLATTEN_POSITION"
+            assert d2_by_tid[tid_req].get("account_type") == "darwinex"
+            assert d2_by_tid[tid_req].get("username") == "admin_darwinex"
+        t29_d_ok = True
+
+    except Exception as e:
+        t29_error = e
+    finally:
+        if old_users_29 is not None:
+            globals()["USERS_DIR"] = old_users_29
+        PENDING_SIGNALS_DIR = old_pending_29
+        PROCESSING_SIGNALS_DIR = old_processing_29
+        if old_awaiting_29 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_29
+        if old_state_29 is not None:
+            globals()["ALERT_STATE_FILE"] = old_state_29
+        if old_inbox_29 is not None:
+            globals()["SIGNAL_INBOX_FILE"] = old_inbox_29
+        if old_ny_29 is not None:
+            globals()["get_ny_now"] = old_ny_29
+        if old_ber_29 is not None:
+            globals()["get_berlin_now"] = old_ber_29
+        if old_price_29 is not None:
+            globals()["get_current_price"] = old_price_29
+        if old_send_tg_29 is not None:
+            globals()["send_telegram_message"] = old_send_tg_29
+        yf.download = old_yf_download_29
+        _IN_MEMORY_LOCKS.clear()
+        _IN_MEMORY_LOCKS.update(old_mem_locks_29)
+        import shutil
+        shutil.rmtree(t29_root, ignore_errors=True)
+
+    if t29_error is None and t29_a_ok and t29_b_ok and t29_c_ok and t29_d_ok:
+        log("[PASS] Darwinex 6-Edge-Matrix, Cluster-Differenzierung, Spooler-Tagging & EOD-/Weekend-Weiche")
+    else:
+        err_suffix_29 = f" | Fehler: {type(t29_error).__name__}: {t29_error}" if t29_error is not None else ""
+        log(f"[FAIL] Darwinex 6-Edge-Matrix, Cluster-Differenzierung, Spooler-Tagging & EOD-/Weekend-Weiche (A:{t29_a_ok}, B:{t29_b_ok}, C:{t29_c_ok}, D:{t29_d_ok}){err_suffix_29}")
+        all_passed = False
+
+    # 30. TEST: UNTERDRÜCKUNG MANUELLER SCALE-OUT-/TRAILING-ALARME AUF AUTO-SCHIENEN, RUNNER-KENNZEICHNUNG & DARWINEX-SNAPSHOT-ISOLATION
+    t30_a_ok = False
+    t30_b_ok = False
+    t30_c_ok = False
+    t30_error = None
+
+    old_pending_30 = PENDING_SIGNALS_DIR
+    old_processing_30 = PROCESSING_SIGNALS_DIR
+    old_awaiting_30 = globals().get("AWAITING_APPROVAL_DIR")
+    old_ny_30 = globals().get("get_ny_now")
+    old_ber_30 = globals().get("get_berlin_now")
+    old_price_30 = globals().get("get_current_price")
+
+    t30_root = tempfile.mkdtemp(prefix="test30_")
+    t30_users = os.path.join(t30_root, "users")
+    t30_admin_dir = os.path.join(t30_users, "admin")
+    t30_dwx_dir = os.path.join(t30_users, "admin_darwinex")
+    t30_meesh_dir = os.path.join(t30_users, "meesh")
+    t30_manual_dir = os.path.join(t30_users, "manual_tester")
+    t30_pending = os.path.join(t30_root, "signals", "01_pending")
+    t30_processing = os.path.join(t30_root, "signals", "02_processing")
+    t30_awaiting = os.path.join(t30_root, "signals", "05_awaiting_approval")
+
+    try:
+        for d_path in (
+            t30_admin_dir,
+            t30_dwx_dir,
+            t30_meesh_dir,
+            t30_manual_dir,
+            t30_pending,
+            t30_processing,
+            t30_awaiting,
+        ):
+            os.makedirs(d_path, exist_ok=True)
+
+        PENDING_SIGNALS_DIR = t30_pending
+        PROCESSING_SIGNALS_DIR = t30_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t30_awaiting
+
+        try:
+            t30_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t30_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t30_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t30_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        # Deterministischer Werktag außerhalb aller EOD-/Wochenend-Flatten-Fenster
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 10, 9, 30, 0, tzinfo=t30_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 10, 15, 30, 0, tzinfo=t30_tz_ber)
+
+        t30_prices = {
+            "EURUSD=X": 1.10850,   # +1.70 R (Entry 1.10000, SL 1.09500)
+            "MNQ": 21120.0,        # +2.40 R (Entry 21000.0, SL 20950.0)
+            "NQ=F": 21120.0,
+            "XAUUSD": 2617.0,      # +1.70 R (Entry 2600.0, SL 2590.0)
+            "GC=F": 2617.0,
+            "GBPUSD=X": 1.26200,   # +1.20 R (Entry 1.25000, SL 1.24000)
+            "AAPL": 212.0,         # +1.20 R (Entry 200.0, SL 190.0)
+        }
+        globals()["get_current_price"] = lambda sym, ttl=15: t30_prices.get(str(sym).strip().upper(), 0.0)
+
+        # Teil A: Auto-Schienen (FTMO LIVE_AUTO, EOD-Futures SEMI_AUTO, Darwinex LIVE_AUTO)
+        atomic_write_json(
+            os.path.join(t30_admin_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "ftmo_auto": {
+                        "name": "FTMO 80k Auto",
+                        "account_type": "ftmo",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "1515387754",
+                    },
+                    "mffu_semi": {
+                        "name": "MFFU 100k EOD",
+                        "account_type": "eod_futures",
+                        "execution_mode": "SEMI_AUTO",
+                        "exit_profile": "apex_lock",
+                        "broker_account_id": "DEMO10121489",
+                    },
+                }
+            },
+        )
+        pd.DataFrame([
+            {
+                "id": "T30_FTMO",
+                "status": "OPEN",
+                "symbol": "EURUSD=X",
+                "account_name": "FTMO 80k Auto",
+                "direction": "Long",
+                "entry_price": 1.10000,
+                "sl_price": 1.09500,
+                "initial_sl_price": 1.09500,
+                "current_sl": 1.09500,
+                "tp_price": 0.0,
+                "position_size": 1.0,
+                "point_value": 100000.0,
+                "fx_rate": 0.90909,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+            {
+                "id": "T30_EOD",
+                "status": "OPEN",
+                "symbol": "MNQ",
+                "account_name": "MFFU 100k EOD",
+                "direction": "Long",
+                "entry_price": 21000.0,
+                "sl_price": 20950.0,
+                "initial_sl_price": 20950.0,
+                "current_sl": 20950.0,
+                "tp_price": 21150.0,
+                "position_size": 1.0,
+                "point_value": 2.0,
+                "fx_rate": 1.0,
+                "est_fees_eur": 1.1,
+                "exit_mode": "TARGET_LOCKED",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+        ]).to_csv(os.path.join(t30_admin_dir, "trade_journal.csv"), index=False)
+
+        atomic_write_json(
+            os.path.join(t30_dwx_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "dwx_auto": {
+                        "name": "Darwinex Zero 10k",
+                        "account_type": "darwinex",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "DWX_10001",
+                    }
+                }
+            },
+        )
+        pd.DataFrame([
+            {
+                "id": "T30_DWX",
+                "status": "OPEN",
+                "symbol": "XAUUSD",
+                "account_name": "Darwinex Zero 10k",
+                "direction": "Long",
+                "entry_price": 2600.0,
+                "sl_price": 2590.0,
+                "initial_sl_price": 2590.0,
+                "current_sl": 2590.0,
+                "tp_price": 0.0,
+                "position_size": 0.20,
+                "point_value": 86.0,
+                "fx_rate": 1.0,
+                "est_fees_eur": 0.0,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            }
+        ]).to_csv(os.path.join(t30_dwx_dir, "trade_journal.csv"), index=False)
+
+        t30_alerts_admin, t30_state_admin, _ = check_open_trades(t30_admin_dir)
+        t30_alerts_dwx, _, _ = check_open_trades(t30_dwx_dir)
+        t30_pending_files = os.listdir(t30_pending)
+
+        t30_has_ftmo_so = any(f.startswith("sig_so_") and "T30_FTMO" in f for f in t30_pending_files)
+        t30_has_eod_mod = any(f.startswith("sig_mod_") and "T30_EOD" in f for f in t30_pending_files)
+        t30_has_dwx_so = any(f.startswith("sig_so_") and "T30_DWX" in f for f in t30_pending_files)
+        t30_eod_state_saved = bool(t30_state_admin.get("T30_EOD_trail") and t30_state_admin.get("T30_EOD_be"))
+
+        t30_a_ok = (
+            len(t30_alerts_admin) == 0
+            and len(t30_alerts_dwx) == 0
+            and t30_has_ftmo_so
+            and t30_has_eod_mod
+            and t30_has_dwx_so
+            and t30_eod_state_saved
+        )
+
+        # Teil B: Manuelle Konten (CO_PILOT & privates Swing SEMI_AUTO) bei +1.2 R
+        for f_name in os.listdir(t30_pending):
+            os.remove(os.path.join(t30_pending, f_name))
+
+        atomic_write_json(
+            os.path.join(t30_manual_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "copilot_acc": {
+                        "name": "FTMO Co-Pilot",
+                        "account_type": "ftmo",
+                        "execution_mode": "CO_PILOT",
+                        "exit_profile": "ftmo_swing",
+                    },
+                    "swing_semi_acc": {
+                        "name": "Privat Swing Semi",
+                        "account_type": "private",
+                        "execution_mode": "SEMI_AUTO",
+                        "exit_profile": "prop_guard",
+                    },
+                }
+            },
+        )
+        pd.DataFrame([
+            {
+                "id": "T30_COPILOT_FULL",
+                "status": "OPEN",
+                "symbol": "GBPUSD=X",
+                "account_name": "FTMO Co-Pilot",
+                "direction": "Long",
+                "entry_price": 1.25000,
+                "sl_price": 1.24000,
+                "initial_sl_price": 1.24000,
+                "current_sl": 1.24000,
+                "tp_price": 1.28000,
+                "position_size": 1.0,
+                "point_value": 100000.0,
+                "fx_rate": 0.90,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+            {
+                "id": "T30_SWING_RUNNER",
+                "status": "OPEN",
+                "symbol": "AAPL",
+                "account_name": "Privat Swing Semi",
+                "direction": "Long",
+                "entry_price": 200.0,
+                "sl_price": 190.0,
+                "initial_sl_price": 190.0,
+                "current_sl": 190.0,
+                "tp_price": 230.0,
+                "position_size": 5.5,
+                "point_value": 1.0,
+                "fx_rate": 0.92,
+                "est_fees_eur": 2.0,
+                "exit_mode": "PROP_DEFENSIVE",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+            {
+                "id": "T30_SWING_RUNNER_SO1",
+                "status": "CLOSED",
+                "symbol": "AAPL",
+                "account_name": "Privat Swing Semi",
+                "direction": "Long",
+                "entry_price": 200.0,
+                "sl_price": 190.0,
+                "initial_sl_price": 190.0,
+                "current_sl": 190.0,
+                "tp_price": 230.0,
+                "position_size": 5.5,
+                "point_value": 1.0,
+                "fx_rate": 0.92,
+                "est_fees_eur": 2.0,
+                "exit_mode": "PROP_DEFENSIVE",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+        ]).to_csv(os.path.join(t30_manual_dir, "trade_journal.csv"), index=False)
+
+        t30_alerts_manual, _, _ = check_open_trades(t30_manual_dir)
+        t30_manual_by_key = {k: m for k, m in t30_alerts_manual}
+        t30_copilot_msg = t30_manual_by_key.get("T30_COPILOT_FULL_be", "")
+        t30_runner_msg = t30_manual_by_key.get("T30_SWING_RUNNER_be", "")
+
+        t30_b_ok = (
+            len(t30_alerts_manual) == 2
+            and len(os.listdir(t30_pending)) == 0
+            and "Gesamtposition (100 %, 1)" in t30_copilot_msg
+            and "30% Teilverkauf" in t30_copilot_msg
+            and "Runner (Restposition nach Scale-Out, 5.5)" in t30_runner_msg
+            and "bereits verbucht" in t30_runner_msg
+            and "Teilverkauf empfohlen" not in t30_runner_msg
+            and "50% Teilverkauf" not in t30_runner_msg
+        )
+
+        # Teil C: Strikte Darwinex-Snapshot-Isolation vs. Mandanten-Fallback
+        t30_now_utc = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        atomic_write_json(
+            os.path.join(t30_admin_dir, "fleet_snapshot.json"),
+            {
+                "timestamp": t30_now_utc,
+                "live_prices": {
+                    "EURUSD": {"bid": 1.11111, "ask": 1.11125}
+                },
+            },
+        )
+        t30_dwx_snap_px = get_snapshot_live_price(t30_dwx_dir, "EURUSD=X", is_long=True)
+        t30_meesh_snap_px = get_snapshot_live_price(t30_meesh_dir, "EURUSD=X", is_long=True)
+        t30_c_ok = (t30_dwx_snap_px == 0.0 and abs(t30_meesh_snap_px - 1.11111) < 1e-6)
+
+    except Exception as e:
+        t30_error = e
+    finally:
+        PENDING_SIGNALS_DIR = old_pending_30
+        PROCESSING_SIGNALS_DIR = old_processing_30
+        if old_awaiting_30 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_30
+        if old_ny_30 is not None:
+            globals()["get_ny_now"] = old_ny_30
+        if old_ber_30 is not None:
+            globals()["get_berlin_now"] = old_ber_30
+        if old_price_30 is not None:
+            globals()["get_current_price"] = old_price_30
+        import shutil
+        shutil.rmtree(t30_root, ignore_errors=True)
+
+    if t30_error is None and t30_a_ok and t30_b_ok and t30_c_ok:
+        log("[PASS] Unterdrückung manueller Auto-Alarme, Runner-Kennzeichnung & Darwinex-Snapshot-Isolation")
+    else:
+        err_suffix_30 = f" | Fehler: {type(t30_error).__name__}: {t30_error}" if t30_error is not None else ""
+        log(f"[FAIL] Unterdrückung manueller Auto-Alarme, Runner-Kennzeichnung & Darwinex-Snapshot-Isolation (A:{t30_a_ok}, B:{t30_b_ok}, C:{t30_c_ok}){err_suffix_30}")
+        all_passed = False
+
     log("================================================================================")
     if all_passed:
+        log("✅ ERGEBNIS: 30/30 Tests bestanden!")
         sys.exit(0)
     else:
+        log("❌ ERGEBNIS: Mindestens ein Test von 30 fehlgeschlagen!")
         sys.exit(1)
 
 
