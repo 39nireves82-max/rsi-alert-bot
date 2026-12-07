@@ -740,7 +740,7 @@ def dispatch_swing_semi_auto_stage1(
     setup_label = f"Setup {setup_code} {'Trend-Pullback' if setup_code == 'B' else 'Reversal'}"
 
     card_text = "\n".join([
-        f"🟡 <b>INVARIX SWING SEMI-AUTO — {html.escape(display_name)}</b>",
+        f"🟡 [INVARIX] <b>INVARIX SWING SEMI-AUTO — {html.escape(display_name)}</b>",
         "",
         f"<b>Konto:</b> {html.escape(account_name)}",
         f"<b>Richtung:</b> {html.escape(str(sig_dir_str))}",
@@ -801,7 +801,7 @@ def dispatch_swing_semi_auto_stage1(
         if isinstance(alert_state, dict) and not alert_state.get(hint_key):
             bot_ref = f"@{SWING_SEMI_AUTO_BOT_USERNAME}" if SWING_SEMI_AUTO_BOT_USERNAME else "den INVARIX Swing Semi-Auto Bot"
             hint_msg = (
-                f"ℹ️ <b>SWING SEMI-AUTO BOT AKTIVIERUNG ERFORDERLICH</b>\n\n"
+                f"ℹ️ [INVARIX] <b>SWING SEMI-AUTO BOT AKTIVIERUNG ERFORDERLICH</b>\n\n"
                 f"Für dein Konto <b>{html.escape(account_name)}</b> liegt ein Swing-Setup ({html.escape(display_name)}) vor, "
                 f"aber {html.escape(bot_ref)} darf dir noch keine Nachrichten senden.\n\n"
                 f"👉 Bitte öffne {html.escape(bot_ref)} in Telegram und sende einmalig <code>/start</code>."
@@ -1158,7 +1158,7 @@ def _finalize_swing_semi_auto_fill(
         )
 
     receipt_text = (
-        f"✅ <b>SWING TRADE EINGEBUCHT — {html.escape(display_name)}</b>\n"
+        f"✅ [INVARIX] <b>SWING TRADE EINGEBUCHT — {html.escape(display_name)}</b>\n"
         f"{slippage_banner}\n"
         f"<b>Trade-ID:</b> <code>{html.escape(trade_id)}</code>\n"
         f"<b>Konto:</b> {html.escape(account_name)}\n"
@@ -1796,6 +1796,21 @@ def resolve_account_type(acc_key: str, acc: dict) -> str:
         return "ftmo"
     return "private"
 
+
+def resolve_provider_tag(account_type: str = "", account_name: str = "") -> str:
+    """Ermittelt das eindeutige Anbieter-Kürzel für Zeile 1 aller Telegram-Meldungen."""
+    combined = f"{str(account_type or '').strip().lower()} {str(account_name or '').strip().lower()}"
+    if "darwinex" in combined:
+        return "[DARWINEX]"
+    if "ftmo" in combined:
+        return "[FTMO]"
+    if any(term in combined for term in ("eod_futures", "eod futures", "eod-futures", "mffu", "tradeify")):
+        return "[MFFU EOD]"
+    if "apex" in combined:
+        return "[APEX]"
+    return "[INVARIX]"
+
+
 def resolve_account_exit_mode(acc: dict, account_type: str, setup_type: str, symbol: str = "") -> tuple[str, str]:
     if account_type in ["apex", "eod_futures"]:
         fallback = "apex_lock"
@@ -2299,12 +2314,12 @@ def check_open_trades(user_dir: str):
     is_killed, _ = check_kill_switch_active()
     if is_killed:
         if not _KILL_SWITCH_NOTIFIED[0]:
-            send_telegram_message("🛑 <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
+            send_telegram_message("🛑 [INVARIX] <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
             _KILL_SWITCH_NOTIFIED[0] = True
         return [], {}, alert_state_file
     else:
         if _KILL_SWITCH_NOTIFIED[0]:
-            send_telegram_message("🟢 <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
+            send_telegram_message("🟢 [INVARIX] <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
             _KILL_SWITCH_NOTIFIED[0] = False
 
     if not os.path.exists(journal_file):
@@ -2469,6 +2484,8 @@ def check_open_trades(user_dir: str):
                 )
             )
 
+        provider_tag = resolve_provider_tag(acc_type, acc_name_raw)
+
         # Säule 9: Defensive Journal-Absicherung (striktes Dictionary-Fallback)
         raw_exit = trade.get("exit_mode")
         exit_mode = str(raw_exit).strip() if pd.notna(raw_exit) and str(raw_exit).strip() != "nan" else "TRAILING_STOP"
@@ -2627,7 +2644,7 @@ def check_open_trades(user_dir: str):
                     if not alert_state.get(flatten_alert_key):
                         alerts.append((
                             flatten_alert_key,
-                            f"🛑 <b>AUTO-FLATTEN GESPOULT: {html.escape(display_name)} ({acc_name})</b>\n"
+                            f"{provider_tag} 🛑 <b>AUTO-FLATTEN GESPOULT: {html.escape(display_name)} ({acc_name})</b>\n"
                             f"• Grund: {reason_str}\n"
                             f"• Signal zur physischen Glattstellung an Executor übergeben."
                         ))
@@ -2660,7 +2677,7 @@ def check_open_trades(user_dir: str):
             if not alert_state.get(eod_auto_key):
                 alerts.append((
                     eod_auto_key,
-                    f"🛑 AUTO-CLOSE: Position {html.escape(display_name)} wurde zum Schutz vor Übernacht-Regelbrüchen automatisch im Journal geschlossen!"
+                    f"{provider_tag} 🛑 AUTO-CLOSE: Position {html.escape(display_name)} wurde zum Schutz vor Übernacht-Regelbrüchen automatisch im Journal geschlossen!"
                 ))
             continue
 
@@ -2692,7 +2709,7 @@ def check_open_trades(user_dir: str):
                 if not is_live_auto_prop:
                     alerts.append((
                         sl_hit_key,
-                        f"🛑 <b>STOP-LOSS GERISSEN: {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} 🛑 <b>STOP-LOSS GERISSEN: {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name}\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Kurs: {format_price(curr_price, sym)} | SL: {format_price(active_sl, sym)}\n"
@@ -2713,7 +2730,7 @@ def check_open_trades(user_dir: str):
                 if not is_live_auto_prop:
                     alerts.append((
                         tp_hit_key,
-                        f"🎯 <b>TAKE-PROFIT ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} 🎯 <b>TAKE-PROFIT ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name}\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Kurs: {format_price(curr_price, sym)} | TP: {format_price(tp_price, sym)}\n"
@@ -2917,7 +2934,7 @@ def check_open_trades(user_dir: str):
                 elif not highest_alert_triggered:
                     alerts.append((
                         r60_key,
-                        f"👑 <b>MAXIMAL-PROFIT (+6.0 R): {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} 👑 <b>MAXIMAL-PROFIT (+6.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: 50% Peak-Protection aktiv! SL strikt auf die Hälfte des offenen Buchgewinns nachziehen!"
@@ -2936,7 +2953,7 @@ def check_open_trades(user_dir: str):
                 elif not highest_alert_triggered:
                     alerts.append((
                         r40_key,
-                        f"🔥 <b>TRAUM-PROFIT (+4.0 R): {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} 🔥 <b>TRAUM-PROFIT (+4.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Stop-Loss auf mindestens <b>+2.5 R</b> anheben (oder 3.0x ATR Trail)!"
@@ -2955,7 +2972,7 @@ def check_open_trades(user_dir: str):
                 elif not highest_alert_triggered:
                     alerts.append((
                         r30_key,
-                        f"⚡ <b>PARABOLIK-SCHUTZ / CLIMAX (+3.0 R): {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} ⚡ <b>PARABOLIK-SCHUTZ / CLIMAX (+3.0 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Parabolische Übertreibung absichern! Stop-Loss aggressiv auf mindestens +2.0 R nachziehen oder Bar-by-Bar eng am Vorperioden-Extremum trailen, um V-Reversals abzufangen."
@@ -2974,7 +2991,7 @@ def check_open_trades(user_dir: str):
                 elif not highest_alert_triggered:
                     alerts.append((
                         r25_key,
-                        f"🎯 <b>GEWINNSICHERUNG (+2.5 R): {html.escape(display_name)} ({direction})</b>\n"
+                        f"{provider_tag} 🎯 <b>GEWINNSICHERUNG (+2.5 R): {html.escape(display_name)} ({direction})</b>\n"
                         f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
                         f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                         f"• Aktion: Stop-Loss jetzt auf mindestens <b>+1.0 R Reingewinn</b> nachziehen!"
@@ -2995,7 +3012,7 @@ def check_open_trades(user_dir: str):
                     if exit_mode == "HOME_RUN_TREND":
                         alerts.append((
                             trail_key,
-                            f"🚀 <b>[HOME-RUN-TREND] TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 🚀 <b>[HOME-RUN-TREND] TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Empfohlener Trail-SL: <b>{format_price(target_new_sl, sym)}</b> (Faktor: {trail_mult}x ATR)"
@@ -3003,7 +3020,7 @@ def check_open_trades(user_dir: str):
                     else:
                         alerts.append((
                             trail_key,
-                            f"📈 <b>TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 📈 <b>TRAILING-STOP AKTIV: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Modus: {str(exit_mode).replace('_', '-')}\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Gewinn: +{current_r:.2f} R erreicht!\n"
@@ -3025,7 +3042,7 @@ def check_open_trades(user_dir: str):
                     if is_runner_tranche:
                         alerts.append((
                             be_key,
-                            f"🛡️ <b>[{str(exit_mode).replace('_', '-')}] RUNNER NET-BE SICHERUNG: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 🛡️ <b>[{str(exit_mode).replace('_', '-')}] RUNNER NET-BE SICHERUNG: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: Teilverkauf ist bereits verbucht. Stop-Loss des Runners auf <b>Netto-Break-Even ({format_price(net_be, sym)})</b> sichern!"
@@ -3033,7 +3050,7 @@ def check_open_trades(user_dir: str):
                     elif exit_mode == "DEFENSIVE_EMERGENCY":
                         alerts.append((
                             be_key,
-                            f"🚨 <b>[DEFENSIVE-EMERGENCY] SLIPPAGE-SCHUTZ & FRÜHES NET-BE: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 🚨 <b>[DEFENSIVE-EMERGENCY] SLIPPAGE-SCHUTZ & FRÜHES NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>50% Teilverkauf</b> & Stop-Loss sofort auf <b>Netto-Break-Even</b> ziehen!"
@@ -3041,7 +3058,7 @@ def check_open_trades(user_dir: str):
                     elif exit_mode == "TARGET_LOCKED" and not is_crypto:
                         alerts.append((
                             be_key,
-                            f"⚡ <b>[TARGET-LOCKED] APEX TIGHTENING: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} ⚡ <b>[TARGET-LOCKED] APEX TIGHTENING: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>Keine Teilschließung</b>, SL zieht aggressiv auf 80% des Buchgewinns nach!"
@@ -3049,7 +3066,7 @@ def check_open_trades(user_dir: str):
                     elif exit_mode == "FTMO_SWING":
                         alerts.append((
                             be_key,
-                            f"⚖️ <b>[FTMO-SWING] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} ⚖️ <b>[FTMO-SWING] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>30% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
@@ -3057,7 +3074,7 @@ def check_open_trades(user_dir: str):
                     elif is_crypto:
                         alerts.append((
                             be_key,
-                            f"🪙 <b>KRYPTO SCALE-OUT & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 🪙 <b>KRYPTO SCALE-OUT & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>{scale_pct}% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
@@ -3065,7 +3082,7 @@ def check_open_trades(user_dir: str):
                     elif exit_mode == "PROP_DEFENSIVE":
                         alerts.append((
                             be_key,
-                            f"🛡️ <b>[PROP-DEFENSIVE] SCALE-OUT 50% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
+                            f"{provider_tag} 🛡️ <b>[PROP-DEFENSIVE] SCALE-OUT 50% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                             f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                             f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                             f"• Aktion: <b>50% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
@@ -3074,7 +3091,7 @@ def check_open_trades(user_dir: str):
                         if exit_mode == "HOME_RUN_TREND":
                             alerts.append((
                                 be_key,
-                                f"🚀 <b>[HOME-RUN-TREND] NET-BE ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
+                                f"{provider_tag} 🚀 <b>[HOME-RUN-TREND] NET-BE ERREICHT: {html.escape(display_name)} ({direction})</b>\n"
                                 f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                                 f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                                 f"• Aktion: <b>Kein Teilverkauf</b> (Home-Run Modus). SL auf Netto-Break-Even!"
@@ -3082,7 +3099,7 @@ def check_open_trades(user_dir: str):
                         else:
                             alerts.append((
                                 be_key,
-                                f"⚖️ <b>[ALPHA-CASHFLOW] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
+                                f"{provider_tag} ⚖️ <b>[ALPHA-CASHFLOW] SCALE-OUT 30% & NET-BE: {html.escape(display_name)} ({direction})</b>\n"
                                 f"• Konto: {acc_name} | Gewinn: +{current_r:.2f} R erreicht!\n"
                                 f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                                 f"• Aktion: <b>30% Teilverkauf</b> empfohlen. SL auf Netto-Break-Even!"
@@ -3096,7 +3113,7 @@ def check_open_trades(user_dir: str):
         if atr_days > 0 and days_held > (atr_days * 1.5) and not alert_state.get(time_key):
             alerts.append((
                 time_key,
-                f"⏳ <b>TIME-STOP WARNUNG: {html.escape(display_name)}</b>\n"
+                f"{provider_tag} ⏳ <b>TIME-STOP WARNUNG: {html.escape(display_name)}</b>\n"
                 f"• Konto: {acc_name}\n"
                 f"• Position: <b>{html.escape(pos_scope)}</b>\n"
                 f"• Haltedauer: {days_held} Tage (Erwartet: {int(atr_days)} Tage)\n"
@@ -4055,6 +4072,22 @@ def run_watchlist_entry_screener():
                     header, account_badges = get_telegram_header_and_badges(non_semi_accounts, is_crypto, is_short)
                     if is_other_deriv:
                         header = "🧪 INVARIX LABOR ALERT (PHASE 7 QUARANTÄNE)"
+
+                    provider_tags = []
+                    for acc, a_type in non_semi_accounts:
+                        p_tag = resolve_provider_tag(a_type, acc.get("name", ""))
+                        if p_tag not in provider_tags:
+                            provider_tags.append(p_tag)
+                    provider_badge = (
+                        f"[{' | '.join(t.strip('[]') for t in provider_tags)}]"
+                        if provider_tags
+                        else "[INVARIX]"
+                    )
+                    header_parts = header.split(" ", 1)
+                    if len(header_parts) == 2:
+                        header_with_provider = f"{header_parts[0]} {provider_badge} {header_parts[1]}"
+                    else:
+                        header_with_provider = f"{provider_badge} {header}"
                         
                     accounts_str = "\n".join(account_badges)
                     
@@ -4088,7 +4121,7 @@ def run_watchlist_entry_screener():
 
                     tp_display = "Kein TP (Offener Trend-Runner)" if eff_tp <= 0.0 else format_price(eff_tp, sym_u)
 
-                    msg = f"""<b>{header} — {html.escape(display_name)}</b>
+                    msg = f"""<b>{header_with_provider} — {html.escape(display_name)}</b>
 
 {routing_str}
 {exec_mode_str}
@@ -4192,13 +4225,13 @@ def main():
             is_killed, _ = check_kill_switch_active()
             if is_killed:
                 if not _KILL_SWITCH_NOTIFIED[0]:
-                    send_telegram_message("🛑 <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
+                    send_telegram_message("🛑 [INVARIX] <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
                     _KILL_SWITCH_NOTIFIED[0] = True
                 time.sleep(POLLING_INTERVAL)
                 continue
             else:
                 if _KILL_SWITCH_NOTIFIED[0]:
-                    send_telegram_message("🟢 <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
+                    send_telegram_message("🟢 [INVARIX] <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
                     _KILL_SWITCH_NOTIFIED[0] = False
             try:
                 if not os.path.exists(USERS_DIR):
@@ -4251,7 +4284,18 @@ def main():
                             if copilot_alerts and chat_id:
                                 successful_keys = []
                                 for state_key, msg_text in copilot_alerts:
-                                    full_msg = f"🤖 <b>TRADE COPILOT ALARM ({html.escape(user_folder.upper())})</b> 🤖\n\n{msg_text}"
+                                    copilot_tag = "[INVARIX]"
+                                    body_text = str(msg_text or "")
+                                    for known_tag in ("[DARWINEX]", "[FTMO]", "[MFFU EOD]", "[APEX]", "[INVARIX]"):
+                                        if body_text.startswith(f"{known_tag} "):
+                                            copilot_tag = known_tag
+                                            body_text = body_text[len(known_tag) + 1:]
+                                            break
+                                        if body_text.startswith(known_tag):
+                                            copilot_tag = known_tag
+                                            body_text = body_text[len(known_tag):].lstrip()
+                                            break
+                                    full_msg = f"🤖 {copilot_tag} <b>TRADE COPILOT ALARM ({html.escape(user_folder.upper())})</b> 🤖\n\n{body_text}"
                                     if send_telegram_message(full_msg, chat_id):
                                         successful_keys.append(state_key)
                                         alerts_sent += 1
@@ -6599,12 +6643,321 @@ def run_tests():
         log(f"[FAIL] Unterdrückung manueller Auto-Alarme, Runner-Kennzeichnung & Darwinex-Snapshot-Isolation (A:{t30_a_ok}, B:{t30_b_ok}, C:{t30_c_ok}){err_suffix_30}")
         all_passed = False
 
+    # 31. TEST: ANBIETER-KOPFZEILEN IN TELEGRAM-MELDUNGEN (RESOLVER, SCREENER & COPILOT-ALARME)
+    t31_a_ok = False
+    t31_b_ok = False
+    t31_c_ok = False
+    t31_error = None
+
+    old_users_31 = globals().get("USERS_DIR")
+    old_pending_31 = PENDING_SIGNALS_DIR
+    old_processing_31 = PROCESSING_SIGNALS_DIR
+    old_awaiting_31 = globals().get("AWAITING_APPROVAL_DIR")
+    old_state_31 = globals().get("ALERT_STATE_FILE")
+    old_inbox_31 = globals().get("SIGNAL_INBOX_FILE")
+    old_ny_31 = globals().get("get_ny_now")
+    old_ber_31 = globals().get("get_berlin_now")
+    old_price_31 = globals().get("get_current_price")
+    old_send_tg_31 = globals().get("send_telegram_message")
+    old_yf_download_31 = yf.download
+    old_mem_locks_31 = set(_IN_MEMORY_LOCKS)
+
+    t31_root = tempfile.mkdtemp(prefix="test31_")
+    t31_users = os.path.join(t31_root, "users")
+    t31_ftmo_dir = os.path.join(t31_users, "ftmo_t31")
+    t31_dwx_dir = os.path.join(t31_users, "admin_darwinex")
+    t31_mffu_dir = os.path.join(t31_users, "mffu_t31")
+    t31_pending = os.path.join(t31_root, "signals", "01_pending")
+    t31_processing = os.path.join(t31_root, "signals", "02_processing")
+    t31_awaiting = os.path.join(t31_root, "signals", "05_awaiting_approval")
+    t31_state_dir = os.path.join(t31_root, "state")
+    t31_state_file = os.path.join(t31_state_dir, "alert_state.json")
+    t31_inbox_file = os.path.join(t31_state_dir, "signal_inbox.json")
+
+    try:
+        # Teil A: resolve_provider_tag() für alle Anbieter-Kürzel & Fallbacks
+        t31_a_ok = (
+            resolve_provider_tag("darwinex", "") == "[DARWINEX]"
+            and resolve_provider_tag("", "Darwinex Zero 25k") == "[DARWINEX]"
+            and resolve_provider_tag("ftmo", "") == "[FTMO]"
+            and resolve_provider_tag("", "FTMO 80k EUR") == "[FTMO]"
+            and resolve_provider_tag("eod_futures", "") == "[MFFU EOD]"
+            and resolve_provider_tag("", "MFFU 100k EOD") == "[MFFU EOD]"
+            and resolve_provider_tag("", "EOD-Futures Desk") == "[MFFU EOD]"
+            and resolve_provider_tag("", "Tradeify 50k") == "[MFFU EOD]"
+            and resolve_provider_tag("apex", "") == "[APEX]"
+            and resolve_provider_tag("", "Apex 50k PA") == "[APEX]"
+            and resolve_provider_tag("private", "Privat Swing Depot") == "[INVARIX]"
+            and resolve_provider_tag("", "") == "[INVARIX]"
+        )
+
+        # Teil B: Isolierter Screener-Test (FTMO LIVE_AUTO & Darwinex LIVE_AUTO -> Zeile 1 mit Anbieter-Kürzel)
+        for d_path in (
+            t31_ftmo_dir,
+            t31_dwx_dir,
+            t31_mffu_dir,
+            t31_pending,
+            t31_processing,
+            t31_awaiting,
+            t31_state_dir,
+        ):
+            os.makedirs(d_path, exist_ok=True)
+
+        globals()["USERS_DIR"] = t31_users
+        PENDING_SIGNALS_DIR = t31_pending
+        PROCESSING_SIGNALS_DIR = t31_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t31_awaiting
+        globals()["ALERT_STATE_FILE"] = t31_state_file
+        globals()["SIGNAL_INBOX_FILE"] = t31_inbox_file
+
+        try:
+            t31_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t31_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t31_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t31_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        t31_tg_calls = []
+
+        def _mock_send_tg_31(message: str, chat_id_target=None) -> bool:
+            t31_tg_calls.append({"chat_id": chat_id_target, "message": message})
+            return True
+
+        globals()["send_telegram_message"] = _mock_send_tg_31
+
+        # B1: FTMO LIVE_AUTO auf EURUSD=X
+        atomic_write_json(
+            os.path.join(t31_ftmo_dir, "user_profile.json"),
+            {"telegram_chat_id": "310001"},
+        )
+        atomic_write_json(
+            os.path.join(t31_ftmo_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "ftmo_live": {
+                        "id": "ftmo_live",
+                        "name": "FTMO 80k EUR Live",
+                        "account_type": "ftmo",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "FTMO_80K",
+                        "tickers": ["EURUSD=X"],
+                        "direction": "both",
+                        "min_score": 70,
+                        "allowed_setups": ["A", "B"],
+                    }
+                }
+            },
+        )
+        # B2: Darwinex LIVE_AUTO auf GC=F
+        atomic_write_json(
+            os.path.join(t31_dwx_dir, "user_profile.json"),
+            {"telegram_chat_id": "310002"},
+        )
+        atomic_write_json(
+            os.path.join(t31_dwx_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "dwx_live": {
+                        "id": "dwx_live",
+                        "name": "Darwinex Zero 25k",
+                        "account_type": "darwinex",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "DWX_25K",
+                        "tickers": ["GC=F"],
+                        "direction": "both",
+                        "min_score": 65,
+                        "allowed_setups": ["A", "B"],
+                    }
+                }
+            },
+        )
+
+        # Deterministische Marktdaten für EURUSD=X (FTMO) und GC=F (Darwinex)
+        t31_idx_1h = pd.date_range(
+            end=datetime.datetime(2026, 11, 10, 12, 0, tzinfo=datetime.timezone.utc),
+            periods=220,
+            freq="1h",
+        )
+        step_31 = (1.10000 - 1.09050) / 10.0
+        t31_eur_closes = (
+            [1.06000] * 150
+            + [1.10000] * 60
+            + [round(1.10000 - step_31 * (k + 1), 5) for k in range(9)]
+            + [1.09050]
+        )
+        t31_eur_highs = [round(c + 0.00010, 5) for c in t31_eur_closes]
+        t31_eur_lows = [round(c - 0.00010, 5) for c in t31_eur_closes]
+        t31_eur_lows[-1] = 1.09000
+        t31_df_eur = pd.DataFrame(
+            {"Open": t31_eur_closes, "High": t31_eur_highs, "Low": t31_eur_lows, "Close": t31_eur_closes, "Volume": [1000] * 220},
+            index=t31_idx_1h,
+        )
+
+        t31_gc_closes = [2500.0 + i * 0.5 for i in range(200)] + [
+            2602.0, 2605.0, 2608.0, 2612.0, 2616.0, 2620.0, 2624.0, 2628.0, 2630.0, 2632.0,
+            2628.0, 2624.0, 2620.0, 2616.0, 2613.0, 2610.0, 2608.0, 2606.0, 2605.0, 2605.0,
+        ]
+        t31_gc_highs = [c + 1.0 for c in t31_gc_closes]
+        t31_gc_lows = [c - 1.0 for c in t31_gc_closes]
+        for k_idx in range(196, 220):
+            t31_gc_lows[k_idx] = max(t31_gc_lows[k_idx], 2590.0)
+        t31_gc_lows[-1] = 2590.0
+        t31_gc_highs[209] = 2645.0
+        t31_df_gc = pd.DataFrame(
+            {"Open": t31_gc_closes, "High": t31_gc_highs, "Low": t31_gc_lows, "Close": t31_gc_closes, "Volume": [1000] * 220},
+            index=t31_idx_1h,
+        )
+
+        t31_active_dfs = {"EURUSD=X": t31_df_eur, "GC=F": t31_df_gc}
+
+        def _mock_yf_download_31(tickers, *args, **kwargs):
+            syms = [tickers] if isinstance(tickers, str) else list(tickers)
+            if len(syms) == 1:
+                sym_req = str(syms[0]).strip().upper()
+                if sym_req in t31_active_dfs:
+                    return t31_active_dfs[sym_req].copy()
+            return pd.DataFrame()
+
+        yf.download = _mock_yf_download_31
+
+        # Dienstag 08:02 NY / 14:02 Berlin -> beide Sessions (EURUSD 07-12 NY & GC 09-18 Berlin) aktiv
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 10, 8, 2, 0, tzinfo=t31_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 10, 14, 2, 0, tzinfo=t31_tz_ber)
+
+        _IN_MEMORY_LOCKS.clear()
+        run_watchlist_entry_screener()
+
+        ftmo_msgs_31 = [c["message"] for c in t31_tg_calls if c["chat_id"] == "310001"]
+        dwx_msgs_31 = [c["message"] for c in t31_tg_calls if c["chat_id"] == "310002"]
+
+        ftmo_line1_31 = ftmo_msgs_31[0].splitlines()[0] if ftmo_msgs_31 else ""
+        dwx_line1_31 = dwx_msgs_31[0].splitlines()[0] if dwx_msgs_31 else ""
+
+        t31_b_ok = (
+            len(ftmo_msgs_31) == 1
+            and ftmo_line1_31.startswith("<b>🚨 [FTMO] ")
+            and len(dwx_msgs_31) == 1
+            and dwx_line1_31.startswith("<b>🚨 [DARWINEX] ")
+        )
+
+        # Teil C: Isolierter check_open_trades()-Test (Auto-Flatten-Spooling auf FTMO & MFFU EOD)
+        for f_name in os.listdir(t31_pending):
+            os.remove(os.path.join(t31_pending, f_name))
+
+        # C1: FTMO Wochenendschluss (Freitag 21:35 MEZ / 15:35 ET)
+        pd.DataFrame([{
+            "id": "T31_FTMO_FLAT",
+            "status": "OPEN",
+            "symbol": "EURUSD=X",
+            "account_name": "FTMO 80k EUR Live",
+            "direction": "Long",
+            "entry_price": 1.10000,
+            "sl_price": 1.09500,
+            "initial_sl_price": 1.09500,
+            "current_sl": 1.09500,
+            "position_size": 1.0,
+            "point_value": 100000.0,
+            "fx_rate": 0.91,
+            "est_fees_eur": 5.5,
+        }]).to_csv(os.path.join(t31_ftmo_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 13, 15, 35, 0, tzinfo=t31_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 13, 21, 35, 0, tzinfo=t31_tz_ber)
+        globals()["get_current_price"] = lambda sym, ttl=15: 1.10100
+
+        t31_ftmo_alerts, _, _ = check_open_trades(t31_ftmo_dir)
+        t31_ftmo_flat_ok = (
+            len(t31_ftmo_alerts) == 1
+            and str(t31_ftmo_alerts[0][1]).startswith("[FTMO] 🛑 <b>AUTO-FLATTEN GESPOULT:")
+        )
+
+        # C2: MFFU EOD 16:00 ET Hard-Flatten (Mittwoch 16:02 ET / 22:02 MEZ)
+        atomic_write_json(
+            os.path.join(t31_mffu_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "mffu_live": {
+                        "id": "mffu_live",
+                        "name": "MFFU 100k EOD",
+                        "account_type": "eod_futures",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "apex_lock",
+                        "broker_account_id": "MFFU_DEMO_31",
+                        "tickers": ["MNQ"],
+                    }
+                }
+            },
+        )
+        pd.DataFrame([{
+            "id": "T31_MFFU_FLAT",
+            "status": "OPEN",
+            "symbol": "MNQ",
+            "account_name": "MFFU 100k EOD",
+            "direction": "Long",
+            "entry_price": 21000.0,
+            "sl_price": 20950.0,
+            "initial_sl_price": 20950.0,
+            "current_sl": 20950.0,
+            "position_size": 1.0,
+            "point_value": 2.0,
+            "fx_rate": 1.0,
+            "est_fees_eur": 1.1,
+        }]).to_csv(os.path.join(t31_mffu_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 11, 16, 2, 0, tzinfo=t31_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 11, 22, 2, 0, tzinfo=t31_tz_ber)
+        globals()["get_current_price"] = lambda sym, ttl=15: 21010.0
+
+        t31_mffu_alerts, _, _ = check_open_trades(t31_mffu_dir)
+        t31_mffu_flat_ok = (
+            len(t31_mffu_alerts) == 1
+            and str(t31_mffu_alerts[0][1]).startswith("[MFFU EOD] 🛑 <b>AUTO-FLATTEN GESPOULT:")
+        )
+
+        t31_c_ok = t31_ftmo_flat_ok and t31_mffu_flat_ok
+
+    except Exception as e:
+        t31_error = e
+    finally:
+        if old_users_31 is not None:
+            globals()["USERS_DIR"] = old_users_31
+        PENDING_SIGNALS_DIR = old_pending_31
+        PROCESSING_SIGNALS_DIR = old_processing_31
+        if old_awaiting_31 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_31
+        if old_state_31 is not None:
+            globals()["ALERT_STATE_FILE"] = old_state_31
+        if old_inbox_31 is not None:
+            globals()["SIGNAL_INBOX_FILE"] = old_inbox_31
+        if old_ny_31 is not None:
+            globals()["get_ny_now"] = old_ny_31
+        if old_ber_31 is not None:
+            globals()["get_berlin_now"] = old_ber_31
+        if old_price_31 is not None:
+            globals()["get_current_price"] = old_price_31
+        if old_send_tg_31 is not None:
+            globals()["send_telegram_message"] = old_send_tg_31
+        yf.download = old_yf_download_31
+        _IN_MEMORY_LOCKS.clear()
+        _IN_MEMORY_LOCKS.update(old_mem_locks_31)
+        import shutil
+        shutil.rmtree(t31_root, ignore_errors=True)
+
+    if t31_error is None and t31_a_ok and t31_b_ok and t31_c_ok:
+        log("[PASS] Anbieter-Kopfzeilen in Telegram-Meldungen (Resolver, Screener & Copilot-Alarme)")
+    else:
+        err_suffix_31 = f" | Fehler: {type(t31_error).__name__}: {t31_error}" if t31_error is not None else ""
+        log(f"[FAIL] Anbieter-Kopfzeilen in Telegram-Meldungen (A:{t31_a_ok}, B:{t31_b_ok}, C:{t31_c_ok}){err_suffix_31}")
+        all_passed = False
+
     log("================================================================================")
     if all_passed:
-        log("✅ ERGEBNIS: 30/30 Tests bestanden!")
+        log("✅ ERGEBNIS: 31/31 Tests bestanden!")
         sys.exit(0)
     else:
-        log("❌ ERGEBNIS: Mindestens ein Test von 30 fehlgeschlagen!")
+        log("❌ ERGEBNIS: Mindestens ein Test von 31 fehlgeschlagen!")
         sys.exit(1)
 
 
