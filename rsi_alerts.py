@@ -1821,7 +1821,7 @@ def resolve_account_exit_mode(acc: dict, account_type: str, setup_type: str, sym
     else:
         fallback = "prop_guard"
         
-    if account_type == "darwinex":
+    if account_type in ("darwinex", "ftmo"):
         valid_profiles = {
             "apex_lock", "apex_commodity", "ftmo_swing",
             "prop_guard", "defensive_swing", "apex_commodity_scale", "commodity_scale",
@@ -2306,6 +2306,23 @@ def _atomic_update_journal_closures(journal_file: str, closures: dict[str, dict]
         return False
 
 
+def _extract_orig_trade_id(notes_val) -> str:
+    # Extrahiert eine optionale ursprüngliche Ticket-ID (OrigID:<id>) aus dem Journal-Feld notes.
+    import re
+    if notes_val is None:
+        return ""
+    try:
+        if pd.isna(notes_val):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    notes_str = str(notes_val).strip()
+    if not notes_str or notes_str.lower() == "nan":
+        return ""
+    match = re.search(r"OrigID:([^\s;|,]+)", notes_str)
+    return match.group(1).strip() if match else ""
+
+
 def check_open_trades(user_dir: str):
     journal_file = os.path.join(user_dir, "trade_journal.csv")
     config_file = os.path.join(user_dir, "ticker_config.json")
@@ -2389,11 +2406,22 @@ def check_open_trades(user_dir: str):
         pos_raw = trade.get("position_size", trade.get("shares_contracts", 1.0))
         position_size = float(pos_raw) if (pd.notna(pos_raw) and float(pos_raw) > 0) else 1.0
 
+        orig_t_id = _extract_orig_trade_id(trade.get("notes", ""))
+        candidate_trade_ids = []
+        for cid in (t_id.strip(), orig_t_id):
+            if cid and cid.lower() != "nan" and cid not in candidate_trade_ids:
+                candidate_trade_ids.append(cid)
+
         is_runner_tranche = bool(
-            t_id
-            and (
-                "_SO" in t_id
-                or ("id" in df_journal.columns and any(str(r_id).strip().startswith(f"{t_id}_SO") for r_id in df_journal["id"]))
+            (t_id and "_SO" in t_id)
+            or (
+                candidate_trade_ids
+                and "id" in df_journal.columns
+                and any(
+                    str(r_id).strip().startswith(f"{cid}_SO")
+                    for r_id in df_journal["id"]
+                    for cid in candidate_trade_ids
+                )
             )
         )
         if abs(position_size - round(position_size)) < 1e-9:
@@ -2490,7 +2518,19 @@ def check_open_trades(user_dir: str):
         raw_exit = trade.get("exit_mode")
         exit_mode = str(raw_exit).strip() if pd.notna(raw_exit) and str(raw_exit).strip() != "nan" else "TRAILING_STOP"
         
-        if exit_mode == "TRAILING_STOP" or not exit_mode:
+        known_exit_modes = {
+            "FTMO_SWING",
+            "TARGET_LOCKED",
+            "PROP_DEFENSIVE",
+            "HOME_RUN_TREND",
+            "ALPHA_CASHFLOW",
+            "DEFENSIVE_EMERGENCY",
+        }
+        if (
+            exit_mode == "TRAILING_STOP"
+            or not exit_mode
+            or (acc_type == "ftmo" and (exit_mode.lower() == "nan" or exit_mode not in known_exit_modes))
+        ):
             _, exit_mode = resolve_account_exit_mode(matched_acc or {}, acc_type, str(trade.get("setup_type", "")), sym)
 
         if matched_acc:
@@ -2841,50 +2881,69 @@ def check_open_trades(user_dir: str):
                             if round(position_size, 2) >= 0.02:
                                 is_divisible = True
                                 so_fract = 0.30 if exit_mode == "FTMO_SWING" else 0.50
-                                close_qty = math.floor((position_size * so_fract) * 100.0) / 100.0
-                                if close_qty < 0.01: close_qty = 0.01
+                                close_qty = math.floor(((position_size * so_fract) * 100.0) + 1e-9) / 100.0
+                                if close_qty < 0.01:
+                                    close_qty = 0.01
                                 runner_qty = round(position_size - close_qty, 2)
                                     
                         if is_divisible:
                             so_state_key = f"{t_id}_scale_out_spooled"
-                            has_split_journal = any(str(r_id).startswith(f"{t_id}_SO") for r_id in df_journal["id"])
+                            already_spooled_so = any(
+                                bool(alert_state.get(f"{cid}_scale_out_spooled"))
+                                for cid in candidate_trade_ids
+                            )
+                            has_split_journal = bool(
+                                candidate_trade_ids
+                                and "id" in df_journal.columns
+                                and any(
+                                    str(r_id).strip().startswith(f"{cid}_SO")
+                                    for r_id in df_journal["id"]
+                                    for cid in candidate_trade_ids
+                                )
+                            )
                             
                             spool_skip = False
                             for s_dir in [PENDING_SIGNALS_DIR, PROCESSING_SIGNALS_DIR, AWAITING_APPROVAL_DIR]:
                                 if os.path.exists(s_dir):
                                     for f_name in os.listdir(s_dir):
-                                        if t_id in f_name:
+                                        if any(cid in f_name for cid in candidate_trade_ids):
                                             spool_skip = True
                                             break
                                 if spool_skip: break
                                 
-                            if not alert_state.get(so_state_key) and not has_split_journal and not spool_skip:
-                                scale_out_sl = target_new_sl if target_new_sl else net_be
-                                broker_acc_so = (matched_acc.get("broker_account_id") or matched_acc.get("broker_account") or "AUTO_ROUTED") if matched_acc else "AUTO_ROUTED"
-                                so_payload = {
-                                    "action": "SCALE_OUT_AND_PROTECT",
-                                    "trade_id": t_id,
-                                    "symbol": sym,
-                                    "instrument": sym,
-                                    "close_qty": close_qty,
-                                    "runner_qty": runner_qty,
-                                    "exit_price": curr_price,
-                                    "new_sl": scale_out_sl,
-                                    "account_id": broker_acc_so,
-                                    "lab_account_id": matched_acc_id,
-                                    "account_name": acc_name_raw,
-                                    "account_type": acc_type,
-                                    "direction": direction,
-                                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                    "username": username
-                                }
-                                so_filename = f"sig_so_{int(time.time())}_{username}_{t_id}.json"
-                                so_file = os.path.join(PENDING_SIGNALS_DIR, so_filename)
-                                if atomic_write_json(so_file, so_payload):
-                                    alert_state[so_state_key] = True
-                                    atomic_write_json(alert_state_file, alert_state)
-                                    log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-SCALE-OUT gespoolt: {sym} ({acc_name_raw}) -> Close: {close_qty}, Runner: {runner_qty}, SL: {scale_out_sl}")
-                                    scale_out_executed = True
+                            if not is_runner_tranche and not already_spooled_so and not has_split_journal and not spool_skip:
+                                if exit_mode == "FTMO_SWING" and position_size >= 0.04 and close_qty > runner_qty:
+                                    log(
+                                        f"⚠️ [{get_berlin_now().strftime('%H:%M:%S')}] SCALE-OUT ABGEBROCHEN (FTMO_SWING 30/70-Mengenschutz): "
+                                        f"{sym} ({acc_name_raw}) -> close_qty ({close_qty}) > runner_qty ({runner_qty}) bei position_size={position_size}"
+                                    )
+                                else:
+                                    scale_out_sl = target_new_sl if target_new_sl else net_be
+                                    broker_acc_so = (matched_acc.get("broker_account_id") or matched_acc.get("broker_account") or "AUTO_ROUTED") if matched_acc else "AUTO_ROUTED"
+                                    so_payload = {
+                                        "action": "SCALE_OUT_AND_PROTECT",
+                                        "trade_id": t_id,
+                                        "symbol": sym,
+                                        "instrument": sym,
+                                        "close_qty": close_qty,
+                                        "runner_qty": runner_qty,
+                                        "exit_price": curr_price,
+                                        "new_sl": scale_out_sl,
+                                        "account_id": broker_acc_so,
+                                        "lab_account_id": matched_acc_id,
+                                        "account_name": acc_name_raw,
+                                        "account_type": acc_type,
+                                        "direction": direction,
+                                        "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                                        "username": username
+                                    }
+                                    so_filename = f"sig_so_{int(time.time())}_{username}_{t_id}.json"
+                                    so_file = os.path.join(PENDING_SIGNALS_DIR, so_filename)
+                                    if atomic_write_json(so_file, so_payload):
+                                        alert_state[so_state_key] = True
+                                        atomic_write_json(alert_state_file, alert_state)
+                                        log(f"[{get_berlin_now().strftime('%H:%M:%S')}] ✅ AUTO-SCALE-OUT gespoolt: {sym} ({acc_name_raw}) -> Close: {close_qty}, Runner: {runner_qty}, SL: {scale_out_sl}")
+                                        scale_out_executed = True
                                     
                     if scale_out_executed:
                         continue  # Überspringe MODIFY_STOP im aktuellen Lauf
@@ -2907,6 +2966,8 @@ def check_open_trades(user_dir: str):
                             "instrument": sym,
                             "stop_price": target_new_sl,
                             "new_sl": target_new_sl,
+                            "current_price": float(curr_price),
+                            "current_r": round(float(current_r), 2),
                             "trade_id": t_id,
                             "account_id": broker_acc,
                             "lab_account_id": matched_acc_id,
@@ -6952,12 +7013,406 @@ def run_tests():
         log(f"[FAIL] Anbieter-Kopfzeilen in Telegram-Meldungen (A:{t31_a_ok}, B:{t31_b_ok}, C:{t31_c_ok}){err_suffix_31}")
         all_passed = False
 
+    # 32. TEST: FTMO-SWING 30/70-SCALE-OUT-ABSICHERUNG & LIVE-KURS/R-WERT IM MODIFY_STOP-PAYLOAD
+    t32_a_ok = False
+    t32_b_ok = False
+    t32_c_ok = False
+    t32_error = None
+
+    old_pending_32 = PENDING_SIGNALS_DIR
+    old_processing_32 = PROCESSING_SIGNALS_DIR
+    old_awaiting_32 = globals().get("AWAITING_APPROVAL_DIR")
+    old_ny_32 = globals().get("get_ny_now")
+    old_ber_32 = globals().get("get_berlin_now")
+    old_price_32 = globals().get("get_current_price")
+
+    t32_root = tempfile.mkdtemp(prefix="test32_")
+    t32_user_dir = os.path.join(t32_root, "users", "ftmo_t32")
+    t32_pending = os.path.join(t32_root, "signals", "01_pending")
+    t32_processing = os.path.join(t32_root, "signals", "02_processing")
+    t32_awaiting = os.path.join(t32_root, "signals", "05_awaiting_approval")
+
+    try:
+        # Teil A: resolve_account_exit_mode für FTMO mit leerem, fehlendem oder unbekanntem exit_profile
+        t32_a_ok = (
+            resolve_account_exit_mode({}, "ftmo", "SETUP_A", "EURUSD=X") == ("ftmo_swing", "FTMO_SWING")
+            and resolve_account_exit_mode({"exit_profile": ""}, "ftmo", "SETUP_B", "GBPUSD=X") == ("ftmo_swing", "FTMO_SWING")
+            and resolve_account_exit_mode({"exit_profile": None}, "ftmo", "SETUP_A", "USDJPY=X") == ("ftmo_swing", "FTMO_SWING")
+            and resolve_account_exit_mode({"exit_profile": "invalid_profile"}, "ftmo", "SETUP_A", "EURUSD=X") == ("ftmo_swing", "FTMO_SWING")
+        )
+
+        for d_path in (t32_user_dir, t32_pending, t32_processing, t32_awaiting):
+            os.makedirs(d_path, exist_ok=True)
+
+        PENDING_SIGNALS_DIR = t32_pending
+        PROCESSING_SIGNALS_DIR = t32_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t32_awaiting
+
+        try:
+            t32_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t32_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t32_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t32_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 10, 9, 30, 0, tzinfo=t32_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 10, 15, 30, 0, tzinfo=t32_tz_ber)
+
+        atomic_write_json(
+            os.path.join(t32_user_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "ftmo_swing_acc": {
+                        "name": "FTMO 80k Swing",
+                        "account_type": "ftmo",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "FTMO_T32",
+                    }
+                }
+            },
+        )
+
+        # Teil B: FTMO-Swing 30/70-Scale-Out bei position_size=1.84 und +1.0 R -> close_qty=0.55, runner_qty=1.29
+        pd.DataFrame([{
+            "id": "T32_FTMO_SO",
+            "status": "OPEN",
+            "symbol": "EURUSD=X",
+            "account_name": "FTMO 80k Swing",
+            "direction": "Long",
+            "entry_price": 1.10000,
+            "sl_price": 1.09000,
+            "initial_sl_price": 1.09000,
+            "current_sl": 1.09000,
+            "tp_price": 0.0,
+            "position_size": 1.84,
+            "point_value": 100000.0,
+            "fx_rate": 0.91,
+            "est_fees_eur": 5.5,
+            "exit_mode": "",
+            "entry_date": "10/11/2026 09:00",
+            "atr_days": 10.0,
+        }]).to_csv(os.path.join(t32_user_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_current_price"] = lambda sym, ttl=15: 1.11000
+        check_open_trades(t32_user_dir)
+
+        t32_b_files = sorted(f for f in os.listdir(t32_pending) if f.endswith(".json") and not f.startswith("."))
+        t32_b_payload = safe_load_json(os.path.join(t32_pending, t32_b_files[0]), default={}) if len(t32_b_files) == 1 else {}
+        t32_b_ok = (
+            len(t32_b_files) == 1
+            and t32_b_payload.get("action") == "SCALE_OUT_AND_PROTECT"
+            and t32_b_payload.get("close_qty") == 0.55
+            and t32_b_payload.get("runner_qty") == 1.29
+        )
+
+        # Teil C: MODIFY_STOP bei +1.88 R nach verbuchtem Scale-Out inkl. current_price & current_r == 1.88
+        for f_name in os.listdir(t32_pending):
+            os.remove(os.path.join(t32_pending, f_name))
+        t32_state_path = os.path.join(t32_user_dir, "alert_state.json")
+        if os.path.exists(t32_state_path):
+            os.remove(t32_state_path)
+
+        pd.DataFrame([
+            {
+                "id": "T32_FTMO_MOD",
+                "status": "OPEN",
+                "symbol": "EURUSD=X",
+                "account_name": "FTMO 80k Swing",
+                "direction": "Long",
+                "entry_price": 1.10000,
+                "sl_price": 1.09000,
+                "initial_sl_price": 1.09000,
+                "current_sl": 1.10005,
+                "tp_price": 0.0,
+                "position_size": 1.29,
+                "point_value": 100000.0,
+                "fx_rate": 0.91,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+            {
+                "id": "T32_FTMO_MOD_SO1",
+                "status": "CLOSED",
+                "symbol": "EURUSD=X",
+                "account_name": "FTMO 80k Swing",
+                "direction": "Long",
+                "entry_price": 1.10000,
+                "sl_price": 1.09000,
+                "initial_sl_price": 1.09000,
+                "current_sl": 1.10005,
+                "tp_price": 0.0,
+                "position_size": 0.55,
+                "point_value": 100000.0,
+                "fx_rate": 0.91,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+            },
+        ]).to_csv(os.path.join(t32_user_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_current_price"] = lambda sym, ttl=15: 1.11880
+        check_open_trades(t32_user_dir)
+
+        t32_c_files = sorted(f for f in os.listdir(t32_pending) if f.endswith(".json") and not f.startswith("."))
+        t32_c_payload = safe_load_json(os.path.join(t32_pending, t32_c_files[0]), default={}) if len(t32_c_files) == 1 else {}
+        t32_c_ok = (
+            len(t32_c_files) == 1
+            and t32_c_files[0].startswith("sig_mod_")
+            and t32_c_payload.get("action") == "MODIFY_STOP"
+            and isinstance(t32_c_payload.get("current_price"), float)
+            and abs(t32_c_payload.get("current_price") - 1.11880) < 1e-6
+            and isinstance(t32_c_payload.get("current_r"), float)
+            and t32_c_payload.get("current_r") == 1.88
+        )
+
+    except Exception as e:
+        t32_error = e
+    finally:
+        PENDING_SIGNALS_DIR = old_pending_32
+        PROCESSING_SIGNALS_DIR = old_processing_32
+        if old_awaiting_32 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_32
+        if old_ny_32 is not None:
+            globals()["get_ny_now"] = old_ny_32
+        if old_ber_32 is not None:
+            globals()["get_berlin_now"] = old_ber_32
+        if old_price_32 is not None:
+            globals()["get_current_price"] = old_price_32
+        import shutil
+        shutil.rmtree(t32_root, ignore_errors=True)
+
+    if t32_error is None and t32_a_ok and t32_b_ok and t32_c_ok:
+        log("[PASS] FTMO-Swing 30/70-Scale-Out-Absicherung & Live-Kurs/R-Wert im MODIFY_STOP-Payload")
+    else:
+        err_suffix_32 = f" | Fehler: {type(t32_error).__name__}: {t32_error}" if t32_error is not None else ""
+        log(f"[FAIL] FTMO-Swing 30/70-Scale-Out-Absicherung & Live-Kurs/R-Wert im MODIFY_STOP-Payload (A:{t32_a_ok}, B:{t32_b_ok}, C:{t32_c_ok}){err_suffix_32}")
+        all_passed = False
+
+    # 33. TEST: ORIGID-ERKENNUNG NACH MT5-TICKET-WECHSEL GEGEN DOPPEL-SCALE-OUT
+    t33_a_ok = False
+    t33_b_ok = False
+    t33_error = None
+
+    old_pending_33 = PENDING_SIGNALS_DIR
+    old_processing_33 = PROCESSING_SIGNALS_DIR
+    old_awaiting_33 = globals().get("AWAITING_APPROVAL_DIR")
+    old_ny_33 = globals().get("get_ny_now")
+    old_ber_33 = globals().get("get_berlin_now")
+    old_price_33 = globals().get("get_current_price")
+
+    t33_root = tempfile.mkdtemp(prefix="test33_")
+    t33_dwx_dir = os.path.join(t33_root, "users", "admin_darwinex")
+    t33_man_dir = os.path.join(t33_root, "users", "manual_t33")
+    t33_pending = os.path.join(t33_root, "signals", "01_pending")
+    t33_processing = os.path.join(t33_root, "signals", "02_processing")
+    t33_awaiting = os.path.join(t33_root, "signals", "05_awaiting_approval")
+
+    try:
+        assert _extract_orig_trade_id("OrigID:2133997") == "2133997"
+        assert _extract_orig_trade_id("Notiz | OrigID:2133997; Ende") == "2133997"
+        assert _extract_orig_trade_id(None) == ""
+        assert _extract_orig_trade_id(float("nan")) == ""
+
+        for d_path in (t33_dwx_dir, t33_man_dir, t33_pending, t33_processing, t33_awaiting):
+            os.makedirs(d_path, exist_ok=True)
+
+        PENDING_SIGNALS_DIR = t33_pending
+        PROCESSING_SIGNALS_DIR = t33_processing
+        globals()["AWAITING_APPROVAL_DIR"] = t33_awaiting
+
+        try:
+            t33_tz_ny = zoneinfo.ZoneInfo("America/New_York")
+            t33_tz_ber = zoneinfo.ZoneInfo("Europe/Berlin")
+        except Exception:
+            t33_tz_ny = datetime.timezone(datetime.timedelta(hours=-5))
+            t33_tz_ber = datetime.timezone(datetime.timedelta(hours=1))
+
+        globals()["get_ny_now"] = lambda: datetime.datetime(2026, 11, 10, 9, 30, 0, tzinfo=t33_tz_ny)
+        globals()["get_berlin_now"] = lambda: datetime.datetime(2026, 11, 10, 15, 30, 0, tzinfo=t33_tz_ber)
+
+        # Teil A: Darwinex LIVE_AUTO Runner mit neuem Ticket "2200999" und OrigID:2133997 bei +1.5 R
+        atomic_write_json(
+            os.path.join(t33_dwx_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "dwx_auto": {
+                        "name": "Darwinex Zero 25k",
+                        "account_type": "darwinex",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "ftmo_swing",
+                        "broker_account_id": "DWX_T33",
+                    }
+                }
+            },
+        )
+        atomic_write_json(
+            os.path.join(t33_dwx_dir, "alert_state.json"),
+            {"2133997_scale_out_spooled": True},
+        )
+        pd.DataFrame([
+            {
+                "id": "2133997_SO1",
+                "status": "CLOSED",
+                "symbol": "XAUUSD",
+                "account_name": "Darwinex Zero 25k",
+                "direction": "Long",
+                "entry_price": 2600.0,
+                "sl_price": 2590.0,
+                "initial_sl_price": 2590.0,
+                "current_sl": 2600.0,
+                "tp_price": 0.0,
+                "position_size": 0.03,
+                "point_value": 86.0,
+                "fx_rate": 1.0,
+                "est_fees_eur": 0.0,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+                "notes": "",
+            },
+            {
+                "id": "2200999",
+                "status": "OPEN",
+                "symbol": "XAUUSD",
+                "account_name": "Darwinex Zero 25k",
+                "direction": "Long",
+                "entry_price": 2600.0,
+                "sl_price": 2590.0,
+                "initial_sl_price": 2590.0,
+                "current_sl": 2600.0,
+                "tp_price": 0.0,
+                "position_size": 0.07,
+                "point_value": 86.0,
+                "fx_rate": 1.0,
+                "est_fees_eur": 0.0,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+                "notes": "OrigID:2133997",
+            },
+        ]).to_csv(os.path.join(t33_dwx_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_current_price"] = lambda sym, ttl=15: 2615.0
+        check_open_trades(t33_dwx_dir)
+
+        t33_a_files = sorted(f for f in os.listdir(t33_pending) if f.endswith(".json") and not f.startswith("."))
+        t33_a_so_files = [f for f in t33_a_files if f.startswith("sig_so_")]
+        t33_a_mod_files = [f for f in t33_a_files if f.startswith("sig_mod_")]
+        t33_a_payload = safe_load_json(os.path.join(t33_pending, t33_a_mod_files[0]), default={}) if len(t33_a_mod_files) == 1 else {}
+        t33_a_ok = (
+            len(t33_a_so_files) == 0
+            and len(t33_a_mod_files) == 1
+            and t33_a_payload.get("action") == "MODIFY_STOP"
+            and str(t33_a_payload.get("trade_id", "")) == "2200999"
+        )
+
+        # Teil B: Manueller CO_PILOT Runner mit neuem Ticket "3300999" und OrigID:3300111
+        for f_name in os.listdir(t33_pending):
+            os.remove(os.path.join(t33_pending, f_name))
+
+        atomic_write_json(
+            os.path.join(t33_man_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "ftmo_copilot": {
+                        "name": "FTMO Co-Pilot T33",
+                        "account_type": "ftmo",
+                        "execution_mode": "CO_PILOT",
+                        "exit_profile": "ftmo_swing",
+                    }
+                }
+            },
+        )
+        pd.DataFrame([
+            {
+                "id": "3300111_SO1",
+                "status": "CLOSED",
+                "symbol": "GBPUSD=X",
+                "account_name": "FTMO Co-Pilot T33",
+                "direction": "Long",
+                "entry_price": 1.25000,
+                "sl_price": 1.24000,
+                "initial_sl_price": 1.24000,
+                "current_sl": 1.24000,
+                "tp_price": 1.28000,
+                "position_size": 0.30,
+                "point_value": 100000.0,
+                "fx_rate": 0.90,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+                "notes": "",
+            },
+            {
+                "id": "3300999",
+                "status": "OPEN",
+                "symbol": "GBPUSD=X",
+                "account_name": "FTMO Co-Pilot T33",
+                "direction": "Long",
+                "entry_price": 1.25000,
+                "sl_price": 1.24000,
+                "initial_sl_price": 1.24000,
+                "current_sl": 1.24000,
+                "tp_price": 1.28000,
+                "position_size": 0.70,
+                "point_value": 100000.0,
+                "fx_rate": 0.90,
+                "est_fees_eur": 5.5,
+                "exit_mode": "FTMO_SWING",
+                "entry_date": "10/11/2026 09:00",
+                "atr_days": 10.0,
+                "notes": "OrigID:3300111",
+            },
+        ]).to_csv(os.path.join(t33_man_dir, "trade_journal.csv"), index=False)
+
+        globals()["get_current_price"] = lambda sym, ttl=15: 1.26200
+        t33_man_alerts, _, _ = check_open_trades(t33_man_dir)
+        t33_man_by_key = {k: m for k, m in t33_man_alerts}
+        t33_man_msg = t33_man_by_key.get("3300999_be", "")
+        t33_b_ok = (
+            len(t33_man_alerts) == 1
+            and len(os.listdir(t33_pending)) == 0
+            and "Runner (Restposition nach Scale-Out, 0.7)" in t33_man_msg
+            and "bereits verbucht" in t33_man_msg
+            and "Teilverkauf empfohlen" not in t33_man_msg
+            and "30% Teilverkauf" not in t33_man_msg
+            and "50% Teilverkauf" not in t33_man_msg
+        )
+
+    except Exception as e:
+        t33_error = e
+    finally:
+        PENDING_SIGNALS_DIR = old_pending_33
+        PROCESSING_SIGNALS_DIR = old_processing_33
+        if old_awaiting_33 is not None:
+            globals()["AWAITING_APPROVAL_DIR"] = old_awaiting_33
+        if old_ny_33 is not None:
+            globals()["get_ny_now"] = old_ny_33
+        if old_ber_33 is not None:
+            globals()["get_berlin_now"] = old_ber_33
+        if old_price_33 is not None:
+            globals()["get_current_price"] = old_price_33
+        import shutil
+        shutil.rmtree(t33_root, ignore_errors=True)
+
+    if t33_error is None and t33_a_ok and t33_b_ok:
+        log("[PASS] OrigID-Erkennung nach MT5-Ticket-Wechsel gegen Doppel-Scale-Out")
+    else:
+        err_suffix_33 = f" | Fehler: {type(t33_error).__name__}: {t33_error}" if t33_error is not None else ""
+        log(f"[FAIL] OrigID-Erkennung nach MT5-Ticket-Wechsel gegen Doppel-Scale-Out (A:{t33_a_ok}, B:{t33_b_ok}){err_suffix_33}")
+        all_passed = False
+
     log("================================================================================")
     if all_passed:
-        log("✅ ERGEBNIS: 31/31 Tests bestanden!")
+        log("✅ ERGEBNIS: 33/33 Tests bestanden!")
         sys.exit(0)
     else:
-        log("❌ ERGEBNIS: Mindestens ein Test von 31 fehlgeschlagen!")
+        log("❌ ERGEBNIS: Mindestens ein Test von 33 fehlgeschlagen!")
         sys.exit(1)
 
 
