@@ -2054,10 +2054,12 @@ def format_price(price: float, symbol: str) -> str:
 
 
 def check_forex_min_sl(symbol: str, entry_price: float, sl_price: float) -> tuple[bool, float, float]:
-    """Prüft für Forex-Währungspaare (=X) das deterministische 5,0-Pip-Mindest-SL-Limit."""
-    norm_sym = normalize_symbol(symbol)
+    """Prüft für Forex-Währungspaare (=X) und Euro-FX-Futures (6E=F / M6E) das deterministische 5,0-Pip-Mindest-SL-Limit."""
+    sym_u = str(symbol).strip().upper()
+    norm_sym = normalize_symbol(sym_u)
     risk_distance = abs(float(entry_price) - float(sl_price))
-    if "=X" not in norm_sym:
+    is_fx_future = sym_u in {"6E=F", "M6E", "M6E=F", "6E"} or norm_sym == "6E=F"
+    if "=X" not in norm_sym and not is_fx_future:
         return True, risk_distance, 0.0
     min_required = 0.050 if "JPY" in norm_sym else 0.00050
     is_ok = round(risk_distance, 6) >= round(min_required, 6)
@@ -2412,8 +2414,9 @@ def check_open_trades(user_dir: str):
             if cid and cid.lower() != "nan" and cid not in candidate_trade_ids:
                 candidate_trade_ids.append(cid)
 
+        import re
         is_runner_tranche = bool(
-            (t_id and "_SO" in t_id)
+            (t_id and bool(re.search(r"_SO\d+(?:$|_)", t_id)))
             or (
                 candidate_trade_ids
                 and "id" in df_journal.columns
@@ -5854,10 +5857,12 @@ def run_tests():
         log(f"[FAIL] Swing Semi-Auto 2-Stufen-Workflow (S1:{t27_s1_ok}, S2:{t27_s2_ok}, S3:{t27_s3_ok}){err_suffix_27}")
         all_passed = False
 
-    # 28. TEST: FOREX 5,0-PIP-MINDEST-SL-VORFILTER (EURUSD, USDJPY & SCANNER-BLOCKADE)
+    # 28. TEST: FOREX & 6E=F/M6E 5,0-PIP-MINDEST-SL-VORFILTER (EURUSD, USDJPY, 6E=F/M6E & SCANNER-BLOCKADE)
     t28_unit_ok = False
     t28_run1_ok = False
     t28_run2_ok = False
+    t28_run3_ok = False
+    t28_run4_ok = False
     t28_error = None
 
     old_users_28 = globals().get("USERS_DIR")
@@ -5890,6 +5895,12 @@ def run_tests():
         c28_4_ok, _, c28_4_req = check_forex_min_sl("USDJPY=X", 155.049, 155.000)
         c28_5_ok, _, c28_5_req = check_forex_min_sl("USDJPY=X", 155.050, 155.000)
         c28_6_ok, _, c28_6_req = check_forex_min_sl("6E=F", 1.09020, 1.09000)
+        c28_6b_ok, _, c28_6b_req = check_forex_min_sl("6E=F", 1.09049, 1.09000)
+        c28_7_ok, _, c28_7_req = check_forex_min_sl("M6E", 1.09020, 1.09000)
+        c28_7b_ok, _, c28_7b_req = check_forex_min_sl("M6E", 1.09049, 1.09000)
+        c28_8_ok, _, c28_8_req = check_forex_min_sl("6E=F", 1.09050, 1.09000)
+        c28_9_ok, _, c28_9_req = check_forex_min_sl("M6E", 1.09050, 1.09000)
+        c28_10_ok, _, c28_10_req = check_forex_min_sl("NQ=F", 21010.0, 21000.0)
 
         t28_unit_ok = (
             c28_1_ok is False and c28_1_req == 0.00050
@@ -5897,7 +5908,13 @@ def run_tests():
             and c28_3_ok is True and c28_3_req == 0.00050
             and c28_4_ok is False and c28_4_req == 0.050
             and c28_5_ok is True and c28_5_req == 0.050
-            and c28_6_ok is True and c28_6_req == 0.0
+            and c28_6_ok is False and c28_6_req == 0.00050
+            and c28_6b_ok is False and c28_6b_req == 0.00050
+            and c28_7_ok is False and c28_7_req == 0.00050
+            and c28_7b_ok is False and c28_7b_req == 0.00050
+            and c28_8_ok is True and c28_8_req == 0.00050
+            and c28_9_ok is True and c28_9_req == 0.00050
+            and c28_10_ok is True and c28_10_req == 0.0
         )
 
         # b) End-to-End-Scanner-Prüfung mit isoliertem Temp-Verzeichnis
@@ -5953,12 +5970,42 @@ def run_tests():
                 index=idx_28,
             )
 
-        t28_active_df = [_build_eurusd_df_28(1.09012)]
+        def _build_6e_df_28(last_close: float) -> pd.DataFrame:
+            idx_6e_28 = pd.date_range(
+                end=datetime.datetime(2026, 11, 10, 15, 0, tzinfo=datetime.timezone.utc),
+                periods=880,
+                freq="1h",
+            )
+            step = (1.10000 - last_close) / 10.0
+            closes_4h = (
+                [1.06000] * 150
+                + [1.10000] * 60
+                + [round(1.10000 - step * (k + 1), 5) for k in range(9)]
+                + [last_close]
+            )
+            closes_1h = [v for v in closes_4h for _ in range(4)]
+            highs_1h = [round(c + 0.00010, 5) for c in closes_1h]
+            lows_1h = [round(c - 0.00010, 5) for c in closes_1h]
+            lows_1h[-1] = 1.09000
+            return pd.DataFrame(
+                {
+                    "Open": closes_1h,
+                    "High": highs_1h,
+                    "Low": lows_1h,
+                    "Close": closes_1h,
+                    "Volume": [1000] * 880,
+                },
+                index=idx_6e_28,
+            )
+
+        t28_active_dfs = {"EURUSD=X": _build_eurusd_df_28(1.09012)}
 
         def _mock_yf_download_28(tickers, *args, **kwargs):
             syms = [tickers] if isinstance(tickers, str) else list(tickers)
-            if len(syms) == 1 and str(syms[0]).strip().upper() == "EURUSD=X":
-                return t28_active_df[0].copy()
+            if len(syms) == 1:
+                sym_req = str(syms[0]).strip().upper()
+                if sym_req in t28_active_dfs:
+                    return t28_active_dfs[sym_req].copy()
             return pd.DataFrame()
 
         yf.download = _mock_yf_download_28
@@ -6008,11 +6055,66 @@ def run_tests():
         if os.path.exists(t28_inbox_file):
             os.remove(t28_inbox_file)
         t28_tg_calls.clear()
-        t28_active_df[0] = _build_eurusd_df_28(1.09050)
+        t28_active_dfs = {"EURUSD=X": _build_eurusd_df_28(1.09050)}
 
         run_watchlist_entry_screener()
         r2_pending = [f for f in os.listdir(t28_pending) if f.endswith(".json") and not f.startswith(".")]
         t28_run2_ok = (len(r2_pending) == 1)
+
+        # c) End-to-End-Scanner-Prüfung für 6E=F (4h-Setup auf eod_futures-Konto)
+        for f_name in os.listdir(t28_pending):
+            os.remove(os.path.join(t28_pending, f_name))
+        if os.path.exists(t28_state_file):
+            os.remove(t28_state_file)
+        if os.path.exists(t28_inbox_file):
+            os.remove(t28_inbox_file)
+        t28_tg_calls.clear()
+        _IN_MEMORY_LOCKS.clear()
+
+        t28_dt_ny_6e = datetime.datetime(2026, 11, 10, 11, 2, 0, tzinfo=t28_tz_ny)
+        t28_dt_ber_6e = datetime.datetime(2026, 11, 10, 17, 2, 0, tzinfo=t28_tz_ber)
+        globals()["get_ny_now"] = lambda: t28_dt_ny_6e
+        globals()["get_berlin_now"] = lambda: t28_dt_ber_6e
+
+        atomic_write_json(
+            os.path.join(t28_user_dir, "ticker_config.json"),
+            {
+                "lab_accounts": {
+                    "mffu_eod_live": {
+                        "id": "mffu_eod_live",
+                        "name": "MFFU 100k EOD Live",
+                        "account_type": "eod_futures",
+                        "execution_mode": "LIVE_AUTO",
+                        "exit_profile": "apex_lock",
+                        "broker_account_id": "MFFU_100K",
+                        "tickers": ["6E=F"],
+                        "direction": "both",
+                        "min_score": 65,
+                        "allowed_setups": ["A", "B"],
+                    }
+                }
+            },
+        )
+
+        # Lauf 3: 6E=F 4h-Setup mit 2,5-Pip-Stop (1.09025 vs. 1.09000) -> 0 Pending-Dateien, 0 Telegram-Nachrichten
+        t28_active_dfs = {"6E=F": _build_6e_df_28(1.09025)}
+        run_watchlist_entry_screener()
+        r3_pending = [f for f in os.listdir(t28_pending) if f.endswith(".json") and not f.startswith(".")]
+        t28_run3_ok = (len(r3_pending) == 0 and len(t28_tg_calls) == 0)
+
+        # Lauf 4: 6E=F 4h-Setup mit 5,0-Pip-Stop (1.09050 vs. 1.09000) -> regulär 1 Signaldatei in 01_pending/
+        _IN_MEMORY_LOCKS.clear()
+        if os.path.exists(t28_state_file):
+            os.remove(t28_state_file)
+        if os.path.exists(t28_inbox_file):
+            os.remove(t28_inbox_file)
+        t28_tg_calls.clear()
+        t28_active_dfs = {"6E=F": _build_6e_df_28(1.09050)}
+
+        run_watchlist_entry_screener()
+        r4_pending = [f for f in os.listdir(t28_pending) if f.endswith(".json") and not f.startswith(".")]
+        r4_payload = safe_load_json(os.path.join(t28_pending, r4_pending[0]), default={}) if len(r4_pending) == 1 else {}
+        t28_run4_ok = (len(r4_pending) == 1 and r4_payload.get("symbol") == "6E=F")
 
     except Exception as e:
         t28_error = e
@@ -6039,11 +6141,11 @@ def run_tests():
         import shutil
         shutil.rmtree(t28_root, ignore_errors=True)
 
-    if t28_error is None and t28_unit_ok and t28_run1_ok and t28_run2_ok:
-        log("[PASS] Forex 5,0-Pip-Mindest-SL-Vorfilter (EURUSD, USDJPY & Scanner-Blockade)")
+    if t28_error is None and t28_unit_ok and t28_run1_ok and t28_run2_ok and t28_run3_ok and t28_run4_ok:
+        log("[PASS] Forex & 6E=F/M6E 5,0-Pip-Mindest-SL-Vorfilter (EURUSD, USDJPY, 6E=F/M6E & Scanner-Blockade)")
     else:
         err_suffix_28 = f" | Fehler: {t28_error}" if t28_error is not None else ""
-        log(f"[FAIL] Forex 5,0-Pip-Mindest-SL-Vorfilter (Unit:{t28_unit_ok}, R1:{t28_run1_ok}, R2:{t28_run2_ok}){err_suffix_28}")
+        log(f"[FAIL] Forex & 6E=F/M6E 5,0-Pip-Mindest-SL-Vorfilter (Unit:{t28_unit_ok}, R1:{t28_run1_ok}, R2:{t28_run2_ok}, R3:{t28_run3_ok}, R4:{t28_run4_ok}){err_suffix_28}")
         all_passed = False
 
     # 29. TEST: DARWINEX 6-EDGE-MATRIX, CLUSTER-DIFFERENZIERUNG, SPOOLER-TAGGING & EOD-/WEEKEND-WEICHE
