@@ -740,7 +740,8 @@ def dispatch_swing_semi_auto_stage1(
     setup_label = f"Setup {setup_code} {'Trend-Pullback' if setup_code == 'B' else 'Reversal'}"
 
     card_text = "\n".join([
-        f"🟡 [INVARIX] <b>INVARIX SWING SEMI-AUTO — {html.escape(display_name)}</b>",
+        "🟡 <b>Scanner (INVARIX) · Semi-Auto</b>",
+        f"🔔 <b>Swing-Freigabe: {html.escape(display_name)}</b>",
         "",
         f"<b>Konto:</b> {html.escape(account_name)}",
         f"<b>Richtung:</b> {html.escape(str(sig_dir_str))}",
@@ -801,7 +802,7 @@ def dispatch_swing_semi_auto_stage1(
         if isinstance(alert_state, dict) and not alert_state.get(hint_key):
             bot_ref = f"@{SWING_SEMI_AUTO_BOT_USERNAME}" if SWING_SEMI_AUTO_BOT_USERNAME else "den INVARIX Swing Semi-Auto Bot"
             hint_msg = (
-                f"ℹ️ [INVARIX] <b>SWING SEMI-AUTO BOT AKTIVIERUNG ERFORDERLICH</b>\n\n"
+                "🟡 <b>Scanner (INVARIX) · Semi-Auto</b>\nℹ️ <b>Bot-Aktivierung erforderlich</b>\n\n"
                 f"Für dein Konto <b>{html.escape(account_name)}</b> liegt ein Swing-Setup ({html.escape(display_name)}) vor, "
                 f"aber {html.escape(bot_ref)} darf dir noch keine Nachrichten senden.\n\n"
                 f"👉 Bitte öffne {html.escape(bot_ref)} in Telegram und sende einmalig <code>/start</code>."
@@ -1158,7 +1159,7 @@ def _finalize_swing_semi_auto_fill(
         )
 
     receipt_text = (
-        f"✅ [INVARIX] <b>SWING TRADE EINGEBUCHT — {html.escape(display_name)}</b>\n"
+        f"🟡 <b>Scanner (INVARIX) · Semi-Auto</b>\n✅ <b>Swing-Trade eingebucht: {html.escape(display_name)}</b>\n"
         f"{slippage_banner}\n"
         f"<b>Trade-ID:</b> <code>{html.escape(trade_id)}</code>\n"
         f"<b>Konto:</b> {html.escape(account_name)}\n"
@@ -1811,6 +1812,20 @@ def resolve_provider_tag(account_type: str = "", account_name: str = "") -> str:
     return "[INVARIX]"
 
 
+def resolve_provider_name(account_type: str = "", account_name: str = "") -> str:
+    """Bildet das Anbieter-Kürzel aus resolve_provider_tag auf den Klartext-Anbieternamen ab."""
+    tag = resolve_provider_tag(account_type, account_name)
+    if tag == "[DARWINEX]":
+        return "Darwinex"
+    if tag == "[FTMO]":
+        return "FTMO"
+    if tag == "[MFFU EOD]":
+        return "MFFU EOD"
+    if tag == "[APEX]":
+        return "Apex"
+    return "INVARIX"
+
+
 def resolve_account_exit_mode(acc: dict, account_type: str, setup_type: str, symbol: str = "") -> tuple[str, str]:
     if account_type in ["apex", "eod_futures"]:
         fallback = "apex_lock"
@@ -2333,12 +2348,12 @@ def check_open_trades(user_dir: str):
     is_killed, _ = check_kill_switch_active()
     if is_killed:
         if not _KILL_SWITCH_NOTIFIED[0]:
-            send_telegram_message("🛑 [INVARIX] <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
+            send_telegram_message("🛑 <b>Scanner (INVARIX) · Notaus aktiv</b>\nSignal-Scanner &amp; Spooler pausieren bis zur manuellen Freigabe.")
             _KILL_SWITCH_NOTIFIED[0] = True
         return [], {}, alert_state_file
     else:
         if _KILL_SWITCH_NOTIFIED[0]:
-            send_telegram_message("🟢 [INVARIX] <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
+            send_telegram_message("🟢 <b>Scanner (INVARIX) · Notaus aufgehoben</b>\nSignal-Scanner &amp; Spooler wieder voll aktiv.")
             _KILL_SWITCH_NOTIFIED[0] = False
 
     if not os.path.exists(journal_file):
@@ -4133,25 +4148,26 @@ def run_watchlist_entry_screener():
                 ]
 
                 if non_semi_accounts:
-                    header, account_badges = get_telegram_header_and_badges(non_semi_accounts, is_crypto, is_short)
-                    if is_other_deriv:
-                        header = "🧪 INVARIX LABOR ALERT (PHASE 7 QUARANTÄNE)"
+                    _, account_badges = get_telegram_header_and_badges(non_semi_accounts, is_crypto, is_short)
 
-                    provider_tags = []
+                    provider_names = []
                     for acc, a_type in non_semi_accounts:
-                        p_tag = resolve_provider_tag(a_type, acc.get("name", ""))
-                        if p_tag not in provider_tags:
-                            provider_tags.append(p_tag)
-                    provider_badge = (
-                        f"[{' | '.join(t.strip('[]') for t in provider_tags)}]"
-                        if provider_tags
-                        else "[INVARIX]"
-                    )
-                    header_parts = header.split(" ", 1)
-                    if len(header_parts) == 2:
-                        header_with_provider = f"{header_parts[0]} {provider_badge} {header_parts[1]}"
+                        p_name = resolve_provider_name(a_type, acc.get("name", ""))
+                        if p_name not in provider_names:
+                            provider_names.append(p_name)
+                    provider_label = " | ".join(provider_names) if provider_names else "INVARIX"
+                    all_exp = all(str(acc.get("execution_mode", "CO_PILOT")).strip().upper() == "EXPERIMENT" for acc, _ in non_semi_accounts)
+
+                    if is_crypto or is_other_deriv or all_exp:
+                        top_header = f"🧪 <b>Scanner (INVARIX) · Labor</b>\n🧪 <b>Labor-Setup: {html.escape(display_name)}</b>"
                     else:
-                        header_with_provider = f"{provider_badge} {header}"
+                        if any(str(acc.get("execution_mode", "")).strip().upper() == "LIVE_AUTO" for acc, _ in non_semi_accounts):
+                            mode_label = "Vollauto"
+                        elif any(str(acc.get("execution_mode", "")).strip().upper() == "SEMI_AUTO" for acc, _ in non_semi_accounts):
+                            mode_label = "Semi-Auto"
+                        else:
+                            mode_label = "Co-Pilot"
+                        top_header = f"📡 <b>Scanner ({html.escape(provider_label)}) · {mode_label}</b>\n🚨 <b>Entry-Signal {sig_dir_str}: {html.escape(display_name)}</b>"
                         
                     accounts_str = "\n".join(account_badges)
                     
@@ -4185,7 +4201,7 @@ def run_watchlist_entry_screener():
 
                     tp_display = "Kein TP (Offener Trend-Runner)" if eff_tp <= 0.0 else format_price(eff_tp, sym_u)
 
-                    msg = f"""<b>{header_with_provider} — {html.escape(display_name)}</b>
+                    msg = f"""{top_header}
 
 {routing_str}
 {exec_mode_str}
@@ -4289,13 +4305,13 @@ def main():
             is_killed, _ = check_kill_switch_active()
             if is_killed:
                 if not _KILL_SWITCH_NOTIFIED[0]:
-                    send_telegram_message("🛑 [INVARIX] <b>NOTAUS AKTIV (KILL_SWITCH erkannt)</b>\nSignal-Scanner & Spooler pausieren bis zur manuellen Freigabe.")
+                    send_telegram_message("🛑 <b>Scanner (INVARIX) · Notaus aktiv</b>\nSignal-Scanner &amp; Spooler pausieren bis zur manuellen Freigabe.")
                     _KILL_SWITCH_NOTIFIED[0] = True
                 time.sleep(POLLING_INTERVAL)
                 continue
             else:
                 if _KILL_SWITCH_NOTIFIED[0]:
-                    send_telegram_message("🟢 [INVARIX] <b>NOTAUS AUFGEHOBEN</b>\nSignal-Scanner & Spooler wieder voll aktiv.")
+                    send_telegram_message("🟢 <b>Scanner (INVARIX) · Notaus aufgehoben</b>\nSignal-Scanner &amp; Spooler wieder voll aktiv.")
                     _KILL_SWITCH_NOTIFIED[0] = False
             try:
                 if not os.path.exists(USERS_DIR):
@@ -4359,7 +4375,11 @@ def main():
                                             copilot_tag = known_tag
                                             body_text = body_text[len(known_tag):].lstrip()
                                             break
-                                    full_msg = f"🤖 {copilot_tag} <b>TRADE COPILOT ALARM ({html.escape(user_folder.upper())})</b> 🤖\n\n{body_text}"
+                                    copilot_provider = resolve_provider_name(copilot_tag, "")
+                                    if "AUTO-FLATTEN GESPOULT" in body_text:
+                                        full_msg = f"⚙️ <b>Scanner ({html.escape(copilot_provider)})</b>\n{body_text}"
+                                    else:
+                                        full_msg = f"🤖 <b>Co-Pilot ({html.escape(copilot_provider)})</b>\n{body_text}"
                                     if send_telegram_message(full_msg, chat_id):
                                         successful_keys.append(state_key)
                                         alerts_sent += 1
@@ -5817,7 +5837,7 @@ def run_tests():
 
         t27_receipt_ok = any(
             c["method"] == "sendMessage"
-            and "SWING TRADE EINGEBUCHT" in str(c["payload"].get("text", ""))
+            and "Swing-Trade eingebucht" in str(c["payload"].get("text", ""))
             and "DEFENSIVE_EMERGENCY" in str(c["payload"].get("text", ""))
             for c in t27_sent_calls
         )
@@ -7000,9 +7020,9 @@ def run_tests():
 
         t31_b_ok = (
             len(ftmo_msgs_31) == 1
-            and ftmo_line1_31.startswith("<b>🚨 [FTMO] ")
+            and ftmo_line1_31 == "📡 <b>Scanner (FTMO) · Vollauto</b>"
             and len(dwx_msgs_31) == 1
-            and dwx_line1_31.startswith("<b>🚨 [DARWINEX] ")
+            and dwx_line1_31 == "📡 <b>Scanner (Darwinex) · Vollauto</b>"
         )
 
         # Teil C: Isolierter check_open_trades()-Test (Auto-Flatten-Spooling auf FTMO & MFFU EOD)
